@@ -1,4 +1,4 @@
-"""本地离线音频引擎：SenseVoice ASR + Silero VAD + 中文关键词唤醒 (KWS)"""
+"""本地离线音频引擎：SenseVoice ASR（含实时流式预览）+ Silero VAD + 中文关键词唤醒 (KWS)"""
 from __future__ import annotations
 
 import logging
@@ -18,15 +18,17 @@ logger = logging.getLogger("voice_assistant.audio")
 
 
 class LocalAudioEngine:
-    """封装离线语音唤醒、自动断句录音与 SenseVoice 高精度识别"""
+    """封装离线语音唤醒、自动断句录音（带实时音量/实时字幕回调）与 SenseVoice 识别"""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
         gen = cfg.get("general", {})
+        asr_cfg = cfg.get("asr", {})
         self.sample_rate: int = int(gen.get("sample_rate", 16000))
         self.input_device = gen.get("input_device", None)
-        self.silence_timeout: float = float(gen.get("silence_timeout", 1.2))
+        self.silence_timeout: float = float(gen.get("silence_timeout", 1.0))
         self.max_record_seconds: float = float(gen.get("max_record_seconds", 30.0))
+        self.partial_interval: float = float(asr_cfg.get("partial_interval", 0.55))
 
         self.asr_recognizer = self._load_sensevoice()
         self.vad_model_path = MODELS_DIR / "silero_vad.onnx"
@@ -35,6 +37,7 @@ class LocalAudioEngine:
 
         self.kws = self._load_kws()
         self._stop_recording_event = threading.Event()
+        self._asr_lock = threading.Lock()
 
     def _load_sensevoice(self) -> sherpa_onnx.OfflineRecognizer:
         sv_dir = MODELS_DIR / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
@@ -64,7 +67,6 @@ class LocalAudioEngine:
             logger.warning("未找到 KWS 唤醒模型目录，语音唤醒功能将不可用: %s", kws_dir)
             return None
 
-        # 自动匹配 encoder / decoder / joiner 文件名（兼容 int8 / fp32）
         def find_onnx(prefix: str) -> Path:
             int8 = list(kws_dir.glob(f"{prefix}*.int8.onnx"))
             if int8:
@@ -75,7 +77,14 @@ class LocalAudioEngine:
             raise FileNotFoundError(f"在 {kws_dir} 中未找到 {prefix}*.onnx")
 
         kw_cfg = self.cfg.get("wake_word", {})
-        keywords_list = kw_cfg.get("keywords", ["n ǐ h ǎo zh ù sh ǒu @你好助手"])
+        keywords_list = kw_cfg.get(
+            "keywords",
+            [
+                "n ǐ h ǎo l ù x ī @你好露西",
+                "h ēi l ù x ī @Hey_Lucy",
+                "h èi l ù x ī @Hey_Lucy",
+            ],
+        )
         keywords_file = kws_dir / "custom_keywords.txt"
         keywords_file.write_text("\n".join(keywords_list) + "\n", encoding="utf-8")
 
@@ -98,36 +107,43 @@ class LocalAudioEngine:
     def _create_vad(self) -> sherpa_onnx.VoiceActivityDetector:
         vad_cfg = sherpa_onnx.VadModelConfig()
         vad_cfg.silero_vad.model = str(self.vad_model_path)
-        vad_cfg.silero_vad.threshold = 0.45
+        vad_cfg.silero_vad.threshold = 0.50
         vad_cfg.silero_vad.min_silence_duration = self.silence_timeout
-        vad_cfg.silero_vad.min_speech_duration = 0.2
+        vad_cfg.silero_vad.min_speech_duration = 0.18
         vad_cfg.sample_rate = self.sample_rate
         return sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=self.max_record_seconds + 5)
 
     def stop_recording(self) -> None:
         self._stop_recording_event.set()
 
-    def transcribe_samples(self, samples: np.ndarray) -> str:
-        """对 16kHz float32 单声道音频做离线 SenseVoice 识别"""
+    def transcribe_samples(self, samples: np.ndarray, log_result: bool = True) -> str:
+        """对 16kHz float32 单声道音频做离线 SenseVoice 识别（线程安全）"""
         if samples is None or len(samples) < int(self.sample_rate * 0.15):
             return ""
         t0 = time.perf_counter()
-        stream = self.asr_recognizer.create_stream()
-        stream.accept_waveform(self.sample_rate, samples.astype(np.float32))
-        self.asr_recognizer.decode_stream(stream)
-        text = stream.result.text.strip()
-        logger.info("SenseVoice 识别耗时 %.2fs -> %r", time.perf_counter() - t0, text)
+        with self._asr_lock:
+            stream = self.asr_recognizer.create_stream()
+            stream.accept_waveform(self.sample_rate, samples.astype(np.float32))
+            self.asr_recognizer.decode_stream(stream)
+            text = stream.result.text.strip()
+        if log_result:
+            logger.info("SenseVoice 识别耗时 %.2fs -> %r", time.perf_counter() - t0, text)
         return text
 
-    def record_utterance(self, wait_speech_timeout: float = 6.0) -> np.ndarray | None:
+    def record_utterance(
+        self,
+        wait_speech_timeout: float = 6.5,
+        on_level: Callable[[float], None] | None = None,
+        on_partial: Callable[[str], None] | None = None,
+    ) -> np.ndarray | None:
         """
         打开麦克风录音，通过 Silero VAD 自动检测开始说话和说完静音停顿。
-        也支持外部调用 stop_recording() 立即结束并返回已录音频。
+        录音期间实时回调音量（驱动声波）并定时回调 SenseVoice 流式字幕预览。
         """
         self._stop_recording_event.clear()
         vad = self._create_vad()
         audio_q: queue.Queue[np.ndarray] = queue.Queue()
-        chunk_size = 512  # Silero VAD 标准窗口 (32ms @ 16kHz)
+        chunk_size = 512  # 32ms @ 16kHz
 
         def callback(indata, frames, time_info, status):
             if status:
@@ -137,7 +153,19 @@ class LocalAudioEngine:
         collected: list[np.ndarray] = []
         speech_started = False
         last_speech_time = time.monotonic()
+        last_partial_time = time.monotonic()
         start_time = time.monotonic()
+        partial_busy = threading.Event()
+
+        def run_partial_async(buf_snapshot: np.ndarray) -> None:
+            try:
+                txt = self.transcribe_samples(buf_snapshot, log_result=False)
+                if txt and on_partial:
+                    on_partial(txt)
+            except Exception:
+                pass
+            finally:
+                partial_busy.clear()
 
         with sd.InputStream(
             samplerate=self.sample_rate,
@@ -161,6 +189,11 @@ class LocalAudioEngine:
                 except queue.Empty:
                     continue
 
+                if on_level:
+                    rms = float(np.sqrt(np.mean(chunk * chunk)))
+                    # 归一化放大，便于声波视觉跳动自然
+                    on_level(min(1.0, rms * 14.0))
+
                 vad.accept_waveform(chunk)
                 is_speech = vad.is_speech_detected()
                 if is_speech:
@@ -169,10 +202,23 @@ class LocalAudioEngine:
                         logger.debug("VAD 检测到人声开始")
                     last_speech_time = time.monotonic()
 
-                # 即使尚未触发 speech_started，也保留最近一小段前置缓冲防吞首字
                 collected.append(chunk)
-                if not speech_started and len(collected) > 20:
+                if not speech_started and len(collected) > 18:
                     collected.pop(0)
+
+                # 说话过程中定期刷新实时流式字幕预览
+                if (
+                    speech_started
+                    and on_partial
+                    and not partial_busy.is_set()
+                    and (time.monotonic() - last_partial_time >= self.partial_interval)
+                ):
+                    last_partial_time = time.monotonic()
+                    partial_busy.set()
+                    snapshot = np.concatenate(collected, axis=0)
+                    threading.Thread(
+                        target=run_partial_async, args=(snapshot,), daemon=True
+                    ).start()
 
                 if speech_started and (time.monotonic() - last_speech_time >= self.silence_timeout):
                     logger.debug("VAD 检测到说完静音 %.1fs，结束录音", self.silence_timeout)
@@ -188,7 +234,7 @@ class LocalAudioEngine:
         pause_event: threading.Event,
         on_wake: Callable[[str], None],
     ) -> None:
-        """后台低功耗循环监听中文唤醒词，检测到后回调 on_wake(keyword)"""
+        """后台低功耗循环监听唤醒词（你好露西 / Hey Lucy），检测到后回调 on_wake(keyword)"""
         if self.kws is None:
             return
 
@@ -202,7 +248,6 @@ class LocalAudioEngine:
 
         logger.info("离线语音唤醒监听已启动...")
         while not stop_event.is_set():
-            # 处于暂停状态（例如正在录音听写）时，释放麦克风流避免冲突
             if pause_event.is_set():
                 time.sleep(0.15)
                 continue
@@ -229,7 +274,6 @@ class LocalAudioEngine:
                             kw = result.strip()
                             logger.info("检测到唤醒词: %s", kw)
                             self.kws.reset_stream(stream)
-                            # 清空队列并触发回调（由上层置 pause_event 暂停监听再录音）
                             while not audio_q.empty():
                                 try:
                                     audio_q.get_nowait()

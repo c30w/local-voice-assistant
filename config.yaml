@@ -1,9 +1,9 @@
-# Local Voice Assistant 配置文件
+# Local Voice Assistant (Lucy) 配置文件
 
 general:
-  # 启动时是否开启离线语音唤醒（类似 Hey Siri）
+  # 启动时是否开启离线语音唤醒（Hey Lucy / 你好露西）
   wake_word_enabled: true
-  # 全局快捷键：按一次开始说话（说完自动停止并执行/上屏），再按一次手动提前结束
+  # 全局快捷键：专注极速听写与文本框编辑（按一次开始说话，再按一次提前结束）
   hotkey: "ctrl+alt+space"
   # 仅在识别结果末尾自动去除多余句号（聊天场景更自然）
   strip_trailing_period: false
@@ -12,22 +12,30 @@ general:
   # 录音最长秒数（防忘记关闭）
   max_record_seconds: 30
   # 说完话静音停顿多少秒后自动结束录音
-  silence_timeout: 1.2
+  silence_timeout: 1.0
   # 录音采样率（SenseVoice / Silero VAD 标准 16kHz）
   sample_rate: 16000
   # 麦克风设备索引（null 表示使用系统默认麦克风）
   input_device: null
 
+ui:
+  # 是否开启桌面 Siri 风格卡通悬浮球 + 实时字幕卡片
+  overlay_enabled: true
+  # 助手显示名称
+  assistant_name: "Lucy"
+  # 悬浮窗透明度 (0.75 ~ 1.0)
+  alpha: 0.94
+
 wake_word:
-  # 自定义中文唤醒词（每行格式：带声调拼音 @显示名；也可在 models/kws/keywords.txt 中修改）
+  # 自定义中文/英文音译唤醒词（每行格式：带声调拼音 @显示名）
   keywords:
-    - "n ǐ h ǎo zh ù sh ǒu @你好助手"
-    - "x iǎo zh ù sh ǒu @小助手"
-    - "h ēi zh ù sh ǒu @嘿助手"
-  # 唤醒阈值（越大越防误触，越小越灵敏，建议 0.25~0.45）
+    - "n ǐ h ǎo l ù x ī @你好露西"
+    - "h ēi l ù x ī @Hey_Lucy"
+    - "h èi l ù x ī @Hey_Lucy"
+  # 唤醒阈值（越大越防误触，越小越灵敏，建议 0.25~0.42）
   threshold: 0.30
   # 唤醒后等待开口的最长秒数
-  listen_timeout: 6.0
+  listen_timeout: 6.5
 
 asr:
   # 推理线程数（6核CPU建议 4）
@@ -36,9 +44,11 @@ asr:
   language: "auto"
   # 是否开启逆文本规范化（数字、标点规范化）
   use_itn: true
+  # 说话过程中实时流式预览字幕的刷新间隔（秒）
+  partial_interval: 0.55
 
 llm:
-  # 是否启用本地 Ollama 自由语义编辑文本框（如“把前面提到的每个人删掉”）
+  # 是否启用本地 Ollama（自由语义编辑文本框 + 复杂口语/多步指令规划）
   enabled: true
   # Ollama API 地址
   base_url: "http://127.0.0.1:11434"
@@ -49,11 +59,14 @@ llm:
   # 请求超时秒数
   timeout: 20
 
-# 常用软件语音启动映射（可按本机习惯自由增删）
+# 常用软件语音启动与窗口匹配映射（可按本机习惯自由增删）
 apps:
   微信: "WeChat"
+  链信: "链信"
+  antigravity: "Antigravity"
   浏览器: "chrome"
   谷歌浏览器: "chrome"
+  chrome: "chrome"
   edge: "msedge"
   记事本: "notepad"
   计算器: "calc"

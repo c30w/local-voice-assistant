@@ -1,6 +1,7 @@
-"""本地 Ollama LLM 客户端：负责文本框自由语义编辑"""
+"""本地 Ollama LLM 客户端：负责文本框自由语义编辑 + 复杂多步电脑操控指令规划"""
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -13,13 +14,30 @@ import requests
 
 logger = logging.getLogger("voice_assistant.llm")
 
-SYSTEM_PROMPT = """你是一个极其精准的中文文本编辑引擎。
+EDIT_SYSTEM_PROMPT = """你是一个极其精准的中文文本编辑引擎。
 用户会提供【当前文本框内容】和一条【语音修改指令】（例如“删除掉前面的每个人”、“把上一句改得更正式”、“去掉最后三个字”、“翻译成英文”）。
 
 你必须严格遵守以下规则：
 1. 只输出修改后的最终文本，绝对不要输出任何解释、开场白、Markdown 代码块标记或多余引号。
 2. 除了用户指令要求修改的部分外，完整保留原文其余所有文字、标点和换行格式。
 3. 如果用户要求清空或全部删除，请直接输出空字符串。"""
+
+PLAN_SYSTEM_PROMPT = """你是 Windows 桌面语音助手 Lucy 的意图规划器。
+根据用户的语音指令和【当前已打开窗口列表】，把指令拆解为按顺序执行的 JSON 动作列表。
+
+可用动作类型 (action)：
+- "close_window": 关闭当前窗口或弹窗（不需要 target）
+- "switch_prev": 切换到上一个应用/窗口（不需要 target）
+- "minimize": 最小化当前窗口
+- "maximize": 最大化当前窗口
+- "show_desktop": 显示桌面
+- "switch_window": 切换到已打开的窗口，target 填【当前已打开窗口列表】中最匹配的窗口关键词（如 "Chrome"、"Antigravity"、"链信"、"微信"）
+- "open_app": 打开/启动某个应用，target 填应用名（如 "chrome"、"微信"、"Antigravity"、"记事本"）
+- "edit_text": 修改当前文本框内容，instruction 填用户的修改指令
+- "dictate": 普通说话/打字上屏，不是控制电脑的指令
+
+你必须只输出如下结构的合法 JSON：
+{"actions": [{"action": "...", "target": "..."}]}"""
 
 
 class LocalLLMEditor:
@@ -80,7 +98,7 @@ class LocalLLMEditor:
         payload = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": EDIT_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
             "stream": False,
@@ -105,3 +123,50 @@ class LocalLLMEditor:
         except Exception as e:
             logger.error("调用本地 Ollama 编辑失败: %s", e)
             return None
+
+    def plan_actions(self, utterance: str, open_windows: list[str]) -> list[dict[str, Any]]:
+        """将口语化/复合电脑操控指令解析为有序 JSON 动作列表"""
+        if not self.enabled:
+            return []
+
+        win_str = "\n".join(f"- {w}" for w in open_windows[:12]) or "- (无)"
+        user_prompt = (
+            f"【当前已打开窗口列表】\n{win_str}\n\n"
+            f"【用户语音指令】\n{utterance}\n\n"
+            "请输出 JSON 动作列表："
+        )
+        payload = {
+            "model": self.model,
+            "format": "json",
+            "messages": [
+                {"role": "system", "content": PLAN_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            "stream": False,
+            "keep_alive": self.keep_alive,
+            "options": {
+                "temperature": 0.0,
+                "num_predict": 220,
+            },
+        }
+        t0 = time.perf_counter()
+        try:
+            resp = requests.post(
+                f"{self.base_url}/api/chat",
+                json=payload,
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            raw = (resp.json().get("message", {}).get("content") or "").strip()
+            parsed = json.loads(raw)
+            actions = parsed.get("actions", [])
+            if isinstance(actions, list):
+                logger.info(
+                    "Ollama 复合指令规划耗时 %.2fs -> %s",
+                    time.perf_counter() - t0,
+                    actions,
+                )
+                return actions
+        except Exception as e:
+            logger.error("Ollama 意图规划失败: %s", e)
+        return []
