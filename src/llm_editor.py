@@ -1,4 +1,4 @@
-"""本地 Ollama LLM 客户端：文本框自由语义编辑 + 多步电脑/应用内操控与正文剥离规划"""
+"""本地 Ollama LLM 客户端：文本框自由语义编辑 + 多轮来回对答确认与动作规划"""
 from __future__ import annotations
 
 import json
@@ -22,27 +22,30 @@ EDIT_SYSTEM_PROMPT = """你是一个极其精准的中文文本编辑引擎。
 2. 除了用户指令要求修改的部分外，完整保留原文其余所有文字、标点和换行格式。
 3. 如果用户要求清空或全部删除，请直接输出空字符串。"""
 
-PLAN_SYSTEM_PROMPT = """你是 Windows 桌面语音助手 Lucy 的智能意图规划器。
-根据用户的语音指令、【当前前台软件】和【当前已打开窗口列表】，把指令拆解为按顺序执行的 JSON 动作列表。
+PLAN_SYSTEM_PROMPT = """你是 Windows 桌面语音助手 Lucy（像 Siri / 小爱同学一样自然亲切）的意图规划器。
+根据用户的语音指令、【当前前台软件】、【当前已打开窗口列表】（以及可能存在的【上一轮待确认计划】），输出：
+1. "reply": 一句极其简短自然的中文口语确认话术（不超过 22 字，例如“你想把当前窗口关掉并切换到浏览器，对吗？”）。
+2. "actions": 按顺序执行的 JSON 动作数组。
 
 可用动作类型 (action)：
-- "send_message": 把当前输入框里已有的消息发送出去（不需要 content）
-- "type_and_send": 剥离用户的提示词，只把纯粹正文输入并发送。content 填提取出的纯正文（如用户说“帮我回个消息说我马上到”，则 content 为 "我马上到"）
-- "search_in_app": 在当前前台软件内搜索，target 填搜索关键词
-- "app_shortcut": 触发应用内常用快捷操作，target 仅限以下之一: "new_tab", "close_tab", "refresh", "back", "page_down", "page_up", "save", "copy", "paste"
+- "send_message": 把当前输入框里已有的消息发送出去
+- "type_and_send": 剥离用户的提示词，只把纯粹正文输入并发送（content 填纯正文）
+- "search_in_app": 在当前前台软件内搜索（target 填搜索词）
+- "app_shortcut": 触发应用内快捷操作，target 仅限: "new_tab", "close_tab", "refresh", "back", "page_down", "page_up", "save", "copy", "paste"
 - "close_window": 关闭当前窗口或弹窗
 - "switch_prev": 切换到上一个应用/窗口
 - "minimize": 最小化当前窗口
 - "maximize": 最大化当前窗口
 - "show_desktop": 显示桌面
-- "switch_window": 切换到已打开的窗口，target 填最匹配的窗口关键词
-- "open_app": 打开/启动某个应用，target 填应用名
-- "edit_text": 修改当前文本框内容，instruction 填用户的修改指令
-- "sleep": 用户要求助手休眠/停止监听
+- "switch_window": 切换到已打开的窗口（target 填最匹配的窗口关键词）
+- "open_app": 打开/启动某个应用（target 填应用名）
+- "clear_all": 清空当前输入框的全部文字
+- "edit_text": 修改当前文本框内容（instruction 填用户的修改指令）
+- "sleep": 用户要求助手休眠
 - "dictate": 普通说话/打字上屏，不是控制电脑的指令
 
 你必须只输出如下结构的合法 JSON：
-{"actions": [{"action": "...", "target": "...", "content": "..."}]}"""
+{"reply": "...", "actions": [{"action": "...", "target": "...", "content": "..."}]}"""
 
 
 class LocalLLMEditor:
@@ -133,17 +136,22 @@ class LocalLLMEditor:
         utterance: str,
         open_windows: list[str],
         active_app: str = "default",
-    ) -> list[dict[str, Any]]:
-        """将口语化/复合电脑操控、正文发送指令解析为有序 JSON 动作列表"""
+        previous_context: str = "",
+    ) -> dict[str, Any]:
+        """
+        将口语化/复合电脑操控指令或纠正话语解析为 {"reply": str, "actions": list[dict]}。
+        """
         if not self.enabled:
-            return []
+            return {"reply": "", "actions": []}
 
         win_str = "\n".join(f"- {w}" for w in open_windows[:12]) or "- (无)"
+        prev_block = f"【上一轮待确认计划】\n{previous_context}\n\n" if previous_context else ""
         user_prompt = (
             f"【当前前台软件】{active_app}\n\n"
             f"【当前已打开窗口列表】\n{win_str}\n\n"
-            f"【用户语音指令】\n{utterance}\n\n"
-            "请输出 JSON 动作列表："
+            f"{prev_block}"
+            f"【用户最新语音】\n{utterance}\n\n"
+            "请输出 JSON："
         )
         payload = {
             "model": self.model,
@@ -156,7 +164,7 @@ class LocalLLMEditor:
             "keep_alive": self.keep_alive,
             "options": {
                 "temperature": 0.0,
-                "num_predict": 240,
+                "num_predict": 260,
             },
         }
         t0 = time.perf_counter()
@@ -170,13 +178,15 @@ class LocalLLMEditor:
             raw = (resp.json().get("message", {}).get("content") or "").strip()
             parsed = json.loads(raw)
             actions = parsed.get("actions", [])
+            reply = str(parsed.get("reply") or "").strip()
             if isinstance(actions, list):
                 logger.info(
-                    "Ollama 复合指令规划耗时 %.2fs -> %s",
+                    "Ollama 意图规划耗时 %.2fs -> reply=%r actions=%s",
                     time.perf_counter() - t0,
+                    reply,
                     actions,
                 )
-                return actions
+                return {"reply": reply, "actions": actions}
         except Exception as e:
             logger.error("Ollama 意图规划失败: %s", e)
-        return []
+        return {"reply": "", "actions": []}

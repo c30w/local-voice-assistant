@@ -1,4 +1,4 @@
-"""系统托盘 + Siri 风格萌犬悬浮窗主控应用（支持持续接续对话与自适应语速学习）"""
+"""系统托盘 + Siri 风格萌犬悬浮窗主控应用（v3.1：本地 TTS 语音对答确认 + 持续聆听 + 自适应语速）"""
 from __future__ import annotations
 
 import logging
@@ -20,6 +20,7 @@ from src.overlay_ui import LucyOverlayUI
 from src.speech_profile import AdaptiveSpeechProfile
 from src.system_controller import SystemController
 from src.text_controller import TextController
+from src.tts_engine import LocalTTSEngine
 
 logger = logging.getLogger("voice_assistant.app")
 
@@ -65,6 +66,7 @@ class VoiceAssistantApp:
         self.continuous_timeout: float = float(gen.get("continuous_timeout", 18.0))
 
         self.profile = AdaptiveSpeechProfile(cfg)
+        self.tts = LocalTTSEngine(cfg)
         self.audio = LocalAudioEngine(cfg)
         self.text_ctrl = TextController()
         self.sys_ctrl = SystemController(cfg)
@@ -105,11 +107,7 @@ class VoiceAssistantApp:
                 self.tray_icon.title = f"{self.assistant_name} - {tip}"
 
     def trigger_session(self, source: str = "hotkey") -> None:
-        """
-        触发或终止一次“持续接续对话会话”：
-          - 空闲时触发：进入持续聆听态，说完一句自动执行/上屏，然后保持清醒继续等你接续说话（最多等 18 秒）。
-          - 已在持续聆听中再次点击小狗头/按热键：立刻休眠退出会话。
-        """
+        """触发或结束持续对答会话（支持语音播报与多轮确认）"""
         if self._session_active:
             logger.info("收到手动结束信号 (%s)，退出持续聆听并休眠", source)
             self._session_stop_event.set()
@@ -126,12 +124,24 @@ class VoiceAssistantApp:
             prev_wake_paused = self._wake_pause_event.is_set()
             self._session_active = True
             self._session_stop_event.clear()
+            self.router.clear_pending()
             turn = 0
             try:
                 self._wake_pause_event.set()
                 time.sleep(0.08)
-                self._beep(880, 85)
-                logger.info("[%s] 进入持续聆听会话 (mode=%s)...", source, mode)
+
+                # 唤醒时先展开小狗头并语音应答（播报完再开麦，绝不自录回声）
+                if self.overlay:
+                    self.overlay.set_listening(
+                        f"🐶 {self.assistant_name} 已唤醒",
+                        "我在，请说指令或直接说话打字...",
+                    )
+                if is_wake and self.tts.enabled and self.tts.wake_reply:
+                    self.tts.speak(self.tts.wake_reply)
+                else:
+                    self._beep(880, 85)
+
+                logger.info("[%s] 进入持续对答会话 (mode=%s)...", source, mode)
 
                 while not self._stop_event.is_set() and not self._session_stop_event.is_set():
                     wait_sec = self.listen_timeout if turn == 0 else self.continuous_timeout
@@ -139,12 +149,15 @@ class VoiceAssistantApp:
 
                     self._set_tray_state("listening", "持续聆听中...")
                     if self.overlay:
-                        if turn == 0:
-                            label = f"🐶 {self.assistant_name} 已唤醒，请说话..." if is_wake else f"🐶 {self.assistant_name} 持续听写中..."
-                            hint = "说完自动上屏，可直接接续说话；说“休眠”退出"
+                        if self.router.has_pending():
+                            label = f"🐶 {self.assistant_name} 等待确认 · 请说“确认”或“取消”"
+                            hint = ""
+                        elif turn == 0:
+                            label = f"🐶 {self.assistant_name} 正在聆听..." if is_wake else f"🐶 {self.assistant_name} 持续听写中..."
+                            hint = "直接说话可打字，说操作我会先语音跟你确认"
                         else:
                             label = f"🐶 {self.assistant_name} 继续聆听中..."
-                            hint = ""  # 保留上一句的执行结果提示，开口时实时刷新为新字幕
+                            hint = ""
                         self.overlay.set_listening(label, hint)
 
                     samples, speech_sec, max_mid_pause = self.audio.record_utterance(
@@ -166,41 +179,47 @@ class VoiceAssistantApp:
                             self.overlay.show_result(msg, duration=1.5)
                         break
 
-                    self._set_tray_state("thinking", "正在识别与执行...")
+                    self._set_tray_state("thinking", "正在识别与思考...")
                     if self.overlay:
                         self.overlay.set_thinking("正在最终识别...")
                     text = self.audio.transcribe_samples(samples)
                     if not text:
                         continue
 
-                    # 自适应学习用户本次说话停顿与语速
                     self.profile.record_utterance_stats(speech_sec, max_mid_pause, text)
 
                     if self.overlay:
                         self.overlay.set_thinking(text)
-                    summary, should_sleep = self.router.handle(
+                    summary, should_sleep, speak_text = self.router.handle(
                         text, mode=mode, is_continuation=(turn > 0)
                     )
                     if summary:
                         logger.info("执行结果: %s", summary)
 
                     if should_sleep:
-                        self._beep(520, 80)
                         if self.overlay:
-                            self.overlay.show_result(summary or "💤 Lucy 已休眠", duration=1.6)
+                            self.overlay.show_result(summary or "💤 Lucy 已休眠", duration=1.8)
+                        if speak_text:
+                            self.tts.speak(speak_text)
+                        else:
+                            self._beep(520, 80)
                         break
 
                     if summary and self.overlay:
-                        self.overlay.show_result(summary, duration=2.0, keep_open=True)
+                        self.overlay.show_result(summary, duration=2.2, keep_open=True)
+                    # 同步播报语音（播报期间麦克风关闭，播完后立刻进入下一轮听你回答确认/取消/继续说）
+                    if speak_text:
+                        self.tts.speak(speak_text)
+                    else:
+                        time.sleep(0.30)
                     turn += 1
-                    # 给用户一个短暂视觉反馈窗口，然后无缝继续等待接续说话
-                    time.sleep(0.35)
 
             except Exception as e:
                 logger.exception("持续语音会话异常: %s", e)
                 if self.overlay:
                     self.overlay.show_result(f"⚠️ 执行异常: {e}", duration=2.8)
             finally:
+                self.router.clear_pending()
                 self._session_active = False
                 self._session_stop_event.clear()
                 self._set_tray_state("idle", "休眠待机中")
@@ -211,19 +230,21 @@ class VoiceAssistantApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_wake_detected(self, kw: str) -> None:
-        logger.info("语音唤醒成功 (%s)，进入持续助手模式", kw)
+        logger.info("语音唤醒成功 (%s)，进入持续对答助手模式", kw)
         self.trigger_session(source=f"wake:{kw}")
 
     def _toggle_wake(self, icon, item) -> None:
         self.wake_enabled = not self.wake_enabled
         if self.wake_enabled:
             self._wake_pause_event.clear()
-            logger.info("已开启离线语音唤醒")
         else:
             self._wake_pause_event.set()
-            logger.info("已暂停离线语音唤醒")
         if self.overlay:
             self.overlay.set_wake_enabled(self.wake_enabled)
+
+    def _toggle_tts(self, icon, item) -> None:
+        self.tts.enabled = not self.tts.enabled
+        logger.info("本地语音播报已%s", "开启" if self.tts.enabled else "静音")
 
     def _open_config(self, icon, item) -> None:
         os.startfile(str(DEFAULT_CONFIG_PATH))
@@ -266,7 +287,7 @@ class VoiceAssistantApp:
             logger.info(
                 "本地 Ollama (%s) 状态: %s",
                 self.llm_editor.model,
-                "在线就绪" if ok else "未连接（自由文本编辑与复合规划将待机，听写和快捷窗控不受影响）",
+                "在线就绪" if ok else "未连接（自由文本编辑与复合规划将待机）",
             )
 
         menu = pystray.Menu(
@@ -275,6 +296,11 @@ class VoiceAssistantApp:
                 "启用离线语音唤醒 (Hey Lucy / 你好露西)",
                 self._toggle_wake,
                 checked=lambda item: self.wake_enabled,
+            ),
+            pystray.MenuItem(
+                "启用本地语音播报 (TTS)",
+                self._toggle_tts,
+                checked=lambda item: self.tts.enabled,
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("打开配置文件 (config.yaml)", self._open_config),
@@ -289,7 +315,7 @@ class VoiceAssistantApp:
             menu,
         )
         logger.info(
-            "%s v2.1 已就绪！可喊“Hey Lucy / 你好露西”或按 %s 进入持续聆听。",
+            "%s v3.1 已就绪！可喊“Hey Lucy / 你好露西”或按 %s 唤起（已开启本地语音播报与操作确认闭环）。",
             self.assistant_name,
             self.hotkey_str,
         )

@@ -1,4 +1,4 @@
-"""分层意图路由器 v3.0：宁可安全上屏绝不乱操作 · 快通道覆盖高频指令 · 严控 LLM 触发边界"""
+"""分层意图路由器 v3.1：听写直出零打扰 · 电脑操作先语音来回确认再执行 · 支持多轮纠正闭环"""
 from __future__ import annotations
 
 import logging
@@ -13,12 +13,18 @@ from src.text_controller import TextController
 
 logger = logging.getLogger("voice_assistant.router")
 
-# 0. 休眠口令
+# 0. 休眠 / 确认 / 取消口令
 SLEEP_RE = re.compile(
-    r"^(好的|行|可以)?(休眠|退下|休息吧|休息|结束|结束录音|停止聆听|停止录音|闭嘴|暂停|不用了|没了|好了)$"
+    r"^(?:好的|行|可以)?(?:休眠|退下|休息吧|休息|结束|结束录音|停止聆听|停止录音|闭嘴|暂停|不用了|没了)$"
+)
+CONFIRM_RE = re.compile(
+    r"^(?:确认|确定|对|对的|是的|是|执行|好|好的|可以|没错|行|没问题|嗯|确认执行|就这么办)$"
+)
+CANCEL_RE = re.compile(
+    r"^(?:取消|不对|不是|算了|不要|别执行|不用|停止|错了|不执行)$"
 )
 
-# 1. 清空输入框 & 删除上一句（0.05s 快通道直接执行，绝不交给小模型瞎猜）
+# 1. 清空输入框 & 删除上一句
 CLEAR_ALL_RE = re.compile(
     r"^(?:请|帮我|给我)?(?:"
     r"清空|全部删除|清空输入框|全删了|全部删掉"
@@ -54,7 +60,7 @@ START_MENU_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 5. 自由文本编辑指令（严控仅短句触发，避免长吐槽被误判为编辑指令）
+# 5. 自由文本编辑指令（仅短句触发）
 LLM_EDIT_PATTERNS = [
     re.compile(r"^(?:请|帮我)?(?:删除|删掉|去掉|移除|擦掉)(?:前面|刚才|上面|里面|这里|所有|最后).+"),
     re.compile(r"^(?:请|帮我)?把.+(?:删掉|删除|去掉|改成|换成|替换为|改一下|润色|翻译|缩短|精简|扩写|总结).*"),
@@ -62,7 +68,7 @@ LLM_EDIT_PATTERNS = [
     re.compile(r"^(?:请|帮我)?在.+(?:前面|后面|开头|结尾)(?:加上|添加|插入).+"),
 ]
 
-# 6. 严格的显式复合操控前缀（只有明确以指令动词开头且 <= 26 字才允许调 LLM 规划多步动作）
+# 6. 严格的显式复合操控前缀（只有明确以指令动词开头且 <= 26 字才允许调 LLM 规划）
 EXPLICIT_PLAN_PREFIX_RE = re.compile(
     r"^(?:露西[，,\s]*|请|帮我|给我|先)?(?:打开|启动|切换|切到|切回|关闭|关掉|最小化|最大化|搜索|回一个消息|发一条消息)"
 )
@@ -99,13 +105,31 @@ class IntentRouter:
             cfg.get("general", {}).get("strip_trailing_period", False)
         )
 
+        conf = cfg.get("confirmation", {})
+        self.confirm_enabled: bool = bool(conf.get("enabled", True))
+        self.confirm_window: bool = bool(conf.get("confirm_window_actions", True))
+        self.confirm_send: bool = bool(conf.get("confirm_send_actions", True))
+        self.confirm_edit: bool = bool(conf.get("confirm_edit_actions", True))
+
+        # 多轮确认状态机
+        self.pending_actions: list[dict[str, Any]] = []
+        self.pending_desc: str = ""
+        self.pending_allow_close: bool = False
+
+    def clear_pending(self) -> None:
+        self.pending_actions = []
+        self.pending_desc = ""
+        self.pending_allow_close = False
+
+    def has_pending(self) -> bool:
+        return bool(self.pending_actions)
+
     def _clean_cmd(self, text: str) -> str:
         return re.sub(r"[，。！？、,.!?\s]+$", "", text.strip())
 
     def _run_llm_text_edit(self, instruction: str) -> str:
         original, mode = self.text_ctrl.read_focused_text()
         if mode == "empty" or not original.strip():
-            logger.warning("当前文本框为空，无法执行编辑指令")
             return "⚠️ 当前文本框为空，无法编辑"
 
         edited = self.llm_editor.edit_text(original, instruction)
@@ -125,9 +149,23 @@ class IntentRouter:
         send_res = self.sys_ctrl.send_message_active_app()
         return f"📨 已发正文「{clean_body}」 ({send_res})"
 
-    def _execute_planned_actions(
-        self, actions: list[dict[str, Any]], raw_text: str, allow_close: bool
-    ) -> Tuple[str | None, bool]:
+    def _queue_for_confirmation(
+        self,
+        actions: list[dict[str, Any]],
+        confirm_reply: str,
+        allow_close: bool = False,
+    ) -> Tuple[str, bool, str]:
+        self.pending_actions = actions
+        self.pending_desc = confirm_reply
+        self.pending_allow_close = allow_close
+        speak = confirm_reply
+        if not speak.endswith(("？", "?", "吗", "吗？")):
+            speak = f"{speak}，确认执行吗？"
+        return f"❓ 待确认: {confirm_reply}（请说“确认”或“取消”）", False, speak
+
+    def _execute_actions(
+        self, actions: list[dict[str, Any]], allow_close: bool
+    ) -> Tuple[str, bool, str]:
         results: list[str] = []
         should_sleep = False
         for idx, act in enumerate(actions):
@@ -137,15 +175,15 @@ class IntentRouter:
             target = str(act.get("target", "")).strip()
             content = str(act.get("content", "")).strip()
 
-            if atype == "dictate":
-                return None, False
-
             if idx > 0:
                 time.sleep(0.22)
 
             if atype == "sleep":
                 should_sleep = True
                 results.append("进入休眠")
+            elif atype == "clear_all":
+                self.text_ctrl.clear_all()
+                results.append("已清空输入框")
             elif atype == "send_message":
                 results.append(self.sys_ctrl.send_message_active_app())
             elif atype == "type_and_send" and content:
@@ -156,9 +194,12 @@ class IntentRouter:
                 combo, label = APP_SHORTCUT_MAP[target]
                 self.sys_ctrl.press_combo(combo)
                 results.append(f"已{label}")
+            elif atype == "start_menu":
+                self.sys_ctrl.open_start_menu()
+                results.append("已打开开始菜单")
             elif atype == "close_window":
                 if not allow_close:
-                    logger.warning("安全拦截：用户未明确要求关闭窗口，忽略 LLM 的 close_window")
+                    logger.warning("安全拦截：未明确要求关闭窗口，跳过 close_window")
                     continue
                 _, msg = self.sys_ctrl.close_active()
                 results.append(msg)
@@ -185,125 +226,209 @@ class IntentRouter:
                     ok, msg = self.sys_ctrl.open_app(target)
                     results.append(msg)
             elif atype == "edit_text":
-                instr = str(act.get("instruction") or raw_text)
+                instr = str(act.get("instruction") or content)
                 results.append(self._run_llm_text_edit(instr))
 
-        if results:
-            return "✅ " + " → ".join(results), should_sleep
-        return None, False
+        summary = "✅ " + " → ".join(results) if results else "✅ 已完成"
+        speak = "好的，先休眠啦" if should_sleep else "好的，已执行完成"
+        return summary, should_sleep, speak
+
+    def _dispatch_action(
+        self,
+        actions: list[dict[str, Any]],
+        confirm_reply: str,
+        need_confirm: bool,
+        allow_close: bool = False,
+    ) -> Tuple[str, bool, str]:
+        if self.confirm_enabled and need_confirm:
+            return self._queue_for_confirmation(actions, confirm_reply, allow_close=allow_close)
+        return self._execute_actions(actions, allow_close=allow_close)
 
     def handle(
         self,
         raw_text: str,
         mode: str = "dictation",
         is_continuation: bool = False,
-    ) -> Tuple[str, bool]:
+    ) -> Tuple[str, bool, str]:
         """
-        返回 (执行摘要, should_sleep)：
-          - 优先匹配精确快通道，长叙述句默认安全听写，绝不乱调用小模型执行高危关窗操作。
+        返回 (悬浮窗展示摘要, should_sleep, 语音播报文本 speak_text)：
+          - 听写一段话时 speak_text=""，安静极速上屏；
+          - 执行电脑操作时先语音来回确认，确认后再执行。
         """
         if self.profile.is_noise_or_wake_echo(raw_text):
-            logger.debug("过滤无意义标点或唤醒词回声: %r", raw_text)
-            return "", False
+            return "", False, ""
 
-        # 先应用个人专有名词/中英混读纠偏词典
         text = self.profile.apply_replacements(raw_text.strip())
         cmd = self._clean_cmd(text)
 
+        # ==================== 优先处理：处于“等待用户确认”状态 ====================
+        if self.pending_actions:
+            if CONFIRM_RE.match(cmd):
+                acts = list(self.pending_actions)
+                allow_close = self.pending_allow_close
+                self.clear_pending()
+                return self._execute_actions(acts, allow_close=allow_close)
+
+            if CANCEL_RE.match(cmd):
+                self.clear_pending()
+                return "❎ 已取消本次操作", False, "好的，已取消"
+
+            if SLEEP_RE.match(cmd):
+                self.clear_pending()
+                return "💤 好的，Lucy 先休眠啦", True, "好的，露西先休眠啦"
+
+            # 用户在确认环节补充或纠正需求（例如“不对，我要打开链信不是浏览器”）
+            if self.llm_editor.enabled and len(cmd) <= 30:
+                active_app, _ = self.sys_ctrl.get_active_app_profile()
+                windows = self.sys_ctrl.list_window_titles()
+                prev_ctx = f"原计划说明：{self.pending_desc}\n原动作：{self.pending_actions}"
+                plan = self.llm_editor.plan_actions(
+                    cmd, windows, active_app=active_app, previous_context=prev_ctx
+                )
+                new_actions = [a for a in plan.get("actions", []) if a.get("action") != "dictate"]
+                if new_actions:
+                    reply = plan.get("reply") or "我按你的意思调整好了，确认执行吗？"
+                    allow_close = self.pending_allow_close or bool(EXPLICIT_CLOSE_INTENT_RE.search(cmd))
+                    return self._queue_for_confirmation(new_actions, reply, allow_close=allow_close)
+
+            # 若用户直接开始说一段长正文，自动取消待确认并回归安全听写
+            self.clear_pending()
+
         # ==================== 0. 休眠口令 ====================
         if SLEEP_RE.match(cmd):
-            return "💤 好的，Lucy 先休眠啦", True
+            return "💤 好的，Lucy 先休眠啦", True, "好的，露西先休眠啦"
 
-        # ==================== 1. 高频文本操作快通道 (0.05s) ====================
-        if CLEAR_ALL_RE.match(cmd):
-            self.text_ctrl.clear_all()
-            return "🗑️ 已清空输入框", False
-
+        # ==================== 1. 超安全无害小快捷操作（直接执行不啰嗦） ====================
         if DELETE_LAST_RE.match(cmd):
             if self.text_ctrl.delete_last_utterance():
-                return "⌫ 已删除上一句", False
+                return "⌫ 已删除上一句", False, ""
             self.text_ctrl.undo()
-            return "↩️ 已撤销上一步", False
+            return "↩️ 已撤销上一步", False, ""
 
         if cmd in ("撤回", "撤销", "撤销上一步"):
             self.text_ctrl.undo()
-            return "↩️ 已撤销 (Ctrl+Z)", False
+            return "↩️ 已撤销 (Ctrl+Z)", False, ""
 
         if cmd in ("全选", "全部选中"):
             self.text_ctrl.select_all()
-            return "☑️ 已全选", False
+            return "☑️ 已全选", False, ""
 
         if cmd in ("换行", "换一行"):
-            return self.sys_ctrl.newline_active_app(), False
+            return self.sys_ctrl.newline_active_app(), False, ""
 
         if cmd in ("回车",):
             self.text_ctrl.press_enter()
-            return "↵ 已回车", False
+            return "↵ 已回车", False, ""
 
-        # ==================== 2. 发送消息 & 正文剥离快通道 ====================
+        if cmd in ("向下翻页", "往下翻", "下一页", "向下滚动"):
+            self.sys_ctrl.press_combo("page_down")
+            return "⬇️ 已向下翻页", False, ""
+        if cmd in ("向上翻页", "往上翻", "向上滚动"):
+            self.sys_ctrl.press_combo("page_up")
+            return "⬆️ 已向上翻页", False, ""
+        if cmd in ("刷新", "刷新页面", "重新加载"):
+            self.sys_ctrl.press_combo("f5")
+            return "🔄 已刷新", False, ""
+        if cmd in ("后退", "返回上一页", "上一页"):
+            self.sys_ctrl.press_combo("alt+left")
+            return "⬅️ 已返回上一页", False, ""
+        if cmd in ("保存", "保存文件"):
+            self.sys_ctrl.press_combo("ctrl+s")
+            return "💾 已保存 (Ctrl+S)", False, "已保存"
+
+        # ==================== 2. 需确认的高频电脑/文本操作 ====================
+        if CLEAR_ALL_RE.match(cmd):
+            return self._dispatch_action(
+                [{"action": "clear_all"}],
+                "你是想清空当前输入框的全部文字，对吗？",
+                need_confirm=self.confirm_edit,
+            )
+
         if SEND_ONLY_RE.match(cmd):
-            return self.sys_ctrl.send_message_active_app(), False
+            app_name, _ = self.sys_ctrl.get_active_app_profile()
+            return self._dispatch_action(
+                [{"action": "send_message"}],
+                f"你是想把当前 {app_name} 输入框里的消息发出去，对吗？",
+                need_confirm=self.confirm_send,
+            )
 
         for pat in TYPE_AND_SEND_PATTERNS:
             m = pat.match(cmd)
             if m:
                 body = m.group(1).strip()
                 if body:
-                    return self._type_and_send(body), False
+                    return self._dispatch_action(
+                        [{"action": "type_and_send", "content": body}],
+                        f"你是想只发送正文“{body}”，对吗？",
+                        need_confirm=self.confirm_send,
+                    )
 
-        # ==================== 3. 系统与应用内高频快捷指令快通道 ====================
         if START_MENU_RE.match(cmd):
-            self.sys_ctrl.open_start_menu()
-            return "🪟 已打开开始菜单", False
+            return self._dispatch_action(
+                [{"action": "start_menu"}],
+                "你是想打开 Windows 开始菜单，对吗？",
+                need_confirm=self.confirm_window,
+            )
 
         if cmd in ("新建标签页", "新标签页", "打开新标签"):
-            self.sys_ctrl.press_combo("ctrl+t")
-            return "📑 已新建标签页", False
+            return self._dispatch_action(
+                [{"action": "app_shortcut", "target": "new_tab"}],
+                "你是想新建一个标签页，对吗？",
+                need_confirm=self.confirm_window,
+            )
         if cmd in ("关闭标签页", "关掉标签页", "关闭当前标签"):
-            self.sys_ctrl.press_combo("ctrl+w")
-            return "📑 已关闭标签页", False
-        if cmd in ("刷新", "刷新页面", "重新加载"):
-            self.sys_ctrl.press_combo("f5")
-            return "🔄 已刷新", False
-        if cmd in ("后退", "返回上一页", "上一页"):
-            self.sys_ctrl.press_combo("alt+left")
-            return "⬅️ 已返回上一页", False
-        if cmd in ("向下翻页", "往下翻", "下一页", "向下滚动"):
-            self.sys_ctrl.press_combo("page_down")
-            return "⬇️ 已向下翻页", False
-        if cmd in ("向上翻页", "往上翻", "向上滚动"):
-            self.sys_ctrl.press_combo("page_up")
-            return "⬆️ 已向上翻页", False
-        if cmd in ("保存", "保存文件"):
-            self.sys_ctrl.press_combo("ctrl+s")
-            return "💾 已保存 (Ctrl+S)", False
+            return self._dispatch_action(
+                [{"action": "app_shortcut", "target": "close_tab"}],
+                "你是想关闭当前标签页，对吗？",
+                need_confirm=self.confirm_window,
+            )
 
         if len(cmd) <= 18:
             m_search = re.match(r"^(?:请|帮我)?(?:在当前软件里?|在里面)?(?:搜索|搜一下|查找|找一下)(.+)$", cmd)
             if m_search:
                 q = m_search.group(1).strip()
                 if q:
-                    return self.sys_ctrl.search_in_active_app(q), False
+                    return self._dispatch_action(
+                        [{"action": "search_in_app", "target": q}],
+                        f"你是想在当前软件里搜索“{q}”，对吗？",
+                        need_confirm=self.confirm_window,
+                    )
 
         if re.match(r"^(?:请|帮我)?(?:切换到|切换|切到|切回)?(?:上一个应用|上一个窗口|刚才的应用|刚才的窗口)$", cmd):
-            self.sys_ctrl.switch_previous_window()
-            return "🔀 已切换到上一个应用", False
+            return self._dispatch_action(
+                [{"action": "switch_prev"}],
+                "你是想切换到上一个应用窗口，对吗？",
+                need_confirm=self.confirm_window,
+            )
 
         if re.match(r"^(?:请|帮我)?(?:最小化|最小化窗口|最小化当前窗口)$", cmd):
-            self.sys_ctrl.minimize_active()
-            return "➖ 已最小化当前窗口", False
+            return self._dispatch_action(
+                [{"action": "minimize"}],
+                "你是想最小化当前窗口，对吗？",
+                need_confirm=self.confirm_window,
+            )
 
         if re.match(r"^(?:请|帮我)?(?:最大化|最大化窗口|最大化当前窗口)$", cmd):
-            self.sys_ctrl.maximize_active()
-            return "⬜ 已最大化当前窗口", False
+            return self._dispatch_action(
+                [{"action": "maximize"}],
+                "你是想最大化当前窗口，对吗？",
+                need_confirm=self.confirm_window,
+            )
 
         if re.match(r"^(?:请|帮我)?(?:关闭|关掉)(?:当前|这个|刚才这个|刚才那个)?(?:窗口|弹窗|页面)$", cmd):
-            _, msg = self.sys_ctrl.close_active()
-            return ("❌ " if "已关闭" in msg else "") + msg, False
+            return self._dispatch_action(
+                [{"action": "close_window"}],
+                "你是想关闭当前窗口，对吗？",
+                need_confirm=True,
+                allow_close=True,
+            )
 
         if cmd in ("显示桌面", "返回桌面", "回到桌面"):
-            self.sys_ctrl.show_desktop()
-            return "🖥️ 已显示桌面", False
+            return self._dispatch_action(
+                [{"action": "show_desktop"}],
+                "你是想返回桌面，对吗？",
+                need_confirm=self.confirm_window,
+            )
 
         is_compound = bool(re.search(r"[，,、]|然后|再把|并且|接着", cmd))
         if not is_compound and len(cmd) <= 20:
@@ -311,53 +436,59 @@ class IntentRouter:
             if m_open:
                 app_name = m_open.group(1).strip()
                 if app_name:
-                    ok, msg = self.sys_ctrl.open_app(app_name)
-                    return ("🚀 " if ok else "⚠️ ") + msg, False
+                    return self._dispatch_action(
+                        [{"action": "open_app", "target": app_name}],
+                        f"你是想打开“{app_name}”，对吗？",
+                        need_confirm=self.confirm_window,
+                    )
 
             m_switch = re.match(r"^(?:请|帮我|给我)?(?:切换到|切换|切到|切回|转到)(.+)$", cmd)
             if m_switch:
                 win_name = m_switch.group(1).strip()
                 if win_name:
-                    ok, title = self.sys_ctrl.switch_window(win_name)
-                    return (f"🔀 已切换至: {title}" if ok else f"⚠️ 未找到窗口: {win_name}"), False
+                    return self._dispatch_action(
+                        [{"action": "switch_window", "target": win_name}],
+                        f"你是想切换到“{win_name}”窗口，对吗？",
+                        need_confirm=self.confirm_window,
+                    )
 
-        # ==================== 4. 严格受控的本地 LLM 编辑与多步规划 ====================
-        # 仅短句（<= 22 字且不含抱怨式逗号从句）才触发自由语义编辑
+        # ==================== 3. 本地 AI 自由编辑 & 复合指令（先语音确认再执行） ====================
         if (
             self.llm_editor.enabled
             and len(cmd) <= 22
             and not is_compound
             and any(p.match(cmd) for p in LLM_EDIT_PATTERNS)
         ):
-            logger.info("命中自由文本编辑指令: %r", cmd)
-            return self._run_llm_text_edit(cmd), False
+            return self._dispatch_action(
+                [{"action": "edit_text", "instruction": cmd}],
+                f"你是想让我按“{cmd}”修改当前文本框，对吗？",
+                need_confirm=self.confirm_edit,
+            )
 
-        # 仅当明确以指令动词开头且 <= 26 字的复合/口语指令，才交由本地 LLM 规划多步动作
         if (
             self.llm_editor.enabled
             and mode == "assistant"
             and len(cmd) <= 26
             and EXPLICIT_PLAN_PREFIX_RE.match(cmd)
         ):
-            logger.info("进入本地 Ollama 受控指令规划: %r", cmd)
             active_app, _ = self.sys_ctrl.get_active_app_profile()
             windows = self.sys_ctrl.list_window_titles()
-            actions = self.llm_editor.plan_actions(cmd, windows, active_app=active_app)
+            plan = self.llm_editor.plan_actions(cmd, windows, active_app=active_app)
+            actions = [a for a in plan.get("actions", []) if a.get("action") != "dictate"]
             if actions:
+                reply = plan.get("reply") or f"你是想执行“{cmd}”，对吗？"
                 allow_close = bool(EXPLICIT_CLOSE_INTENT_RE.search(cmd))
-                planned_res, should_sleep = self._execute_planned_actions(
-                    actions, text, allow_close=allow_close
+                return self._dispatch_action(
+                    actions, reply, need_confirm=True, allow_close=allow_close
                 )
-                if planned_res is not None:
-                    return planned_res, should_sleep
 
-        # ==================== 5. 默认安全听写上屏（绝不误操作） ====================
+        # ==================== 4. 默认安全自由听写（直接上屏，安静不打扰） ====================
         output = self.profile.polish_punctuation(
             text,
             is_continuation=is_continuation,
             strip_period=self.strip_trailing_period,
         )
         if not output:
-            return "", False
+            return "", False, ""
         self.text_ctrl.paste_text(output, remember=True)
-        return f"✍️ 已上屏: {output}", False
+        return f"✍️ 已上屏: {output}", False, ""

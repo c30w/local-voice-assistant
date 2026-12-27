@@ -30,6 +30,26 @@ ui:
   # 悬浮窗透明度 (0.75 ~ 1.0)
   alpha: 0.94
 
+tts:
+  # 是否开启本地全离线中文语音播报（SAPI，零网络、零费用）
+  enabled: true
+  # 优先匹配的本地系统语音关键词（如 Huihui / Yaoyao）
+  voice: "Huihui"
+  # 语速 (-10 ~ 10，推荐 1 更自然干脆)
+  rate: 1
+  # 音量 (0 ~ 100)
+  volume: 95
+  # 语音唤醒成功时的简短语音应答（留空则仅播放提示音）
+  wake_reply: "我在"
+
+confirmation:
+  # 开启“先语音来回确认，再执行电脑操作”闭环（自由听写一段话不受影响，直接上屏）
+  enabled: true
+  # 以下各类操作是否先语音向你确认再执行
+  confirm_window_actions: true
+  confirm_send_actions: true
+  confirm_edit_actions: true
+
 wake_word:
   # 自定义唤醒词（支持单条独立加权与阈值：:权重 #阈值 @显示名）
   # Hey Lucy 覆盖多种中式/英式声学发音并单独降低触发阈值至 0.22，大幅提升灵敏度
