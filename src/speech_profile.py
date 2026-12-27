@@ -13,9 +13,10 @@ logger = logging.getLogger("voice_assistant.profile")
 
 PROFILE_PATH = ROOT_DIR / "logs" / "speech_profile.json"
 
-# 误录进正文的唤醒词过滤
+# 误录进正文的唤醒词及残缺半截唤醒词过滤
 WAKE_ECHO_RE = re.compile(
-    r"^(hey[\s,，.]*lucy|he[\s,，.]*lucy|hi[\s,，.]*lucy|你好[，,\s]*露西|露西|你好助手)[。！？.!?,\s]*$",
+    r"^(hey[\s,，.]*lucy|he[\s,，.]*lucy|hi[\s,，.]*lucy|hey[\s,，.]*lu|huccy|t路|"
+    r"你好[，,\s]*露西|露西|你好助手)[。！？.!?,\s]*$",
     re.IGNORECASE,
 )
 # 纯标点/空白过滤（避免孤零零的 '.' 或 '。' 上屏）
@@ -33,6 +34,7 @@ class AdaptiveSpeechProfile:
         gen = cfg.get("general", {})
         self.enabled: bool = bool(gen.get("adaptive_profile", True))
         self.base_silence: float = float(gen.get("silence_timeout", 1.15))
+        self.replacements: dict[str, str] = cfg.get("replacements") or {}
 
         self.samples_count: int = 0
         self.ema_mid_pause: float = 0.45  # 句中最大停顿的指数移动平均（秒）
@@ -118,6 +120,14 @@ class AdaptiveSpeechProfile:
         if WAKE_ECHO_RE.match(s):
             return True
         return False
+
+    def apply_replacements(self, text: str) -> str:
+        """应用 config.yaml 中的个人专有名词与中英混读纠偏词典"""
+        s = text
+        for src, dst in self.replacements.items():
+            if src:
+                s = re.sub(re.escape(src), dst, s, flags=re.IGNORECASE)
+        return s
 
     @staticmethod
     def polish_punctuation(text: str, is_continuation: bool = False, strip_period: bool = False) -> str:

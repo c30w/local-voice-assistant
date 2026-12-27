@@ -13,7 +13,15 @@ import sounddevice as sd
 
 from src.audio_engine import LocalAudioEngine
 from src.config import load_config
-from src.intent_router import SEND_ONLY_RE, SLEEP_RE, TYPE_AND_SEND_PATTERNS
+from src.intent_router import (
+    CLEAR_ALL_RE,
+    DELETE_LAST_RE,
+    EXPLICIT_PLAN_PREFIX_RE,
+    SEND_ONLY_RE,
+    SLEEP_RE,
+    START_MENU_RE,
+    TYPE_AND_SEND_PATTERNS,
+)
 from src.llm_editor import LocalLLMEditor
 from src.overlay_ui import LucyOverlayUI
 from src.speech_profile import AdaptiveSpeechProfile
@@ -58,7 +66,16 @@ def main() -> None:
     assert sp.is_noise_or_wake_echo("正常说话") is False
     print(f"自适应停顿阈值: {sp.get_silence_timeout():.2f}s | 杂音与唤醒词回声过滤通过")
 
-    print("\n=== 4. 回归测试：发送指令 / 正文剥离 / 休眠口令 ===")
+    print("\n=== 4. 回归测试：防误关保护 / 清空快通道 / 词典纠偏 / 发送正文剥离 ===")
+    assert sp.is_noise_or_wake_echo("hey, lu.") is True
+    assert sp.is_noise_or_wake_echo("Huccy.") is True
+    assert sp.apply_replacements("同步到get他，打开ent gravity和sri") == "同步到GitHub，打开Antigravity和Siri"
+    assert CLEAR_ALL_RE.match("把输入框内的文本删掉") is not None
+    assert DELETE_LAST_RE.match("把刚这段删掉") is not None
+    assert START_MENU_RE.match("打开windows键") is not None
+    # 长吐槽包含“关”字，绝不能命中 EXPLICIT_PLAN_PREFIX_RE
+    assert EXPLICIT_PLAN_PREFIX_RE.match("你刚刚成功的把自己关了，但是我不是想要关掉你") is None
+    assert EXPLICIT_PLAN_PREFIX_RE.match("他成功的把自己关了，而且现在他的bat启动文件出了问题") is None
     assert SEND_ONLY_RE.match("把刚才输入的这条消息发送出去") is not None
     assert SEND_ONLY_RE.match("发送这条消息") is not None
     assert SLEEP_RE.match("休眠") is not None
@@ -69,7 +86,7 @@ def main() -> None:
         if m_body:
             break
     assert m_body is not None and m_body.group(1).strip() == "再帮我测试一下"
-    print(f"正文剥离回归通过: '帮我回一个消息，消息的原原文是再帮我测试一下' -> {m_body.group(1)!r}")
+    print("v3.0 全部高危防误触、清空快通道、词典纠偏与正文剥离回归通过！")
 
     print("\n=== 5. 检查本地 Ollama 自由编辑 + 多步动作/正文规划 ===")
     llm = LocalLLMEditor(cfg)

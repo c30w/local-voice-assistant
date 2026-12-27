@@ -141,3 +141,14 @@ apps:
   任务管理器: "taskmgr"
   vscode: "code"
   画图: "mspaint"
+
+# 个人专有名词/中英混读自动纠偏词典（识别后自动替换，可按自己习惯自由扩充）
+replacements:
+  "ant gravity": "Antigravity"
+  "anti gravity": "Antigravity"
+  "ent gravity": "Antigravity"
+  "Crome": "Chrome"
+  "get他": "GitHub"
+  "sri": "Siri"
+  "BATT": "bat"
+

@@ -68,10 +68,14 @@ class TextController:
         self._hotkey(Key.ctrl, "a")
 
     def clear_all(self) -> None:
+        """双保险清空输入框：Ctrl+A 后同时发 Backspace 和 Delete，兼容各类 Electron/浏览器输入框"""
         self._hotkey(Key.ctrl, "a")
-        time.sleep(0.04)
+        time.sleep(0.06)
         self.kb.press(Key.backspace)
         self.kb.release(Key.backspace)
+        time.sleep(0.04)
+        self.kb.press(Key.delete)
+        self.kb.release(Key.delete)
         self.last_pasted_text = ""
 
     def press_enter(self) -> None:

@@ -20,7 +20,7 @@ from pynput.keyboard import Controller, Key
 logger = logging.getLogger("voice_assistant.system")
 
 WINDOW_ALIASES: dict[str, list[str]] = {
-    "antigravity": ["antigravity", "ant gravity", "anti gravity", "反重力"],
+    "antigravity": ["antigravity", "ant gravity", "anti gravity", "ent gravity", "反重力"],
     "微信": ["微信", "wechat"],
     "链信": ["链信", "电信", "练信", "qkpay"],
     "telegram": ["telegram", "电报"],
@@ -243,9 +243,10 @@ class SystemController:
 
         windows = self.list_visible_windows()
         for hwnd, title in windows:
-            tl = title.lower()
-            tl_compact = re.sub(r"[\s\-_]+", "", tl)
-            if any(c in tl or c in tl_compact for c in candidates if len(c) >= 2):
+            # 剔除类似 C:\WINDOWS\system32\ 的系统路径干扰，避免把 cmd.exe 误匹配成 "windows"
+            tl_clean = re.sub(r"[a-z]:\\windows\\system32\\", "", title.lower())
+            tl_compact = re.sub(r"[\s\-_]+", "", tl_clean)
+            if any(c in tl_clean or c in tl_compact for c in candidates if len(c) >= 2):
                 logger.info("切换至窗口: %r (hwnd=%s)", title, hwnd)
                 ok = self._activate_hwnd(hwnd)
                 return ok, title
@@ -328,8 +329,27 @@ class SystemController:
         if hwnd:
             win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
 
-    def close_active(self) -> None:
+    def open_start_menu(self) -> None:
+        """按 Windows 键打开开始菜单"""
+        self.kb.press(Key.cmd)
+        time.sleep(0.04)
+        self.kb.release(Key.cmd)
+
+    def close_active(self) -> tuple[bool, str]:
+        """关闭当前前台窗口，但内置自保护：绝不允许误关 Lucy 自身或其控制台窗口"""
+        hwnd = win32gui.GetForegroundWindow()
+        proc, title = self.get_foreground_app_info()
+        title_l = title.lower()
+        if (
+            proc in ("python", "pythonw")
+            or "lucy" in title_l
+            or "local-voice-assistant" in title_l
+            or (proc == "cmd" and ("start.bat" in title_l or "main.py" in title_l or title_l.endswith("cmd.exe")))
+        ):
+            logger.warning("自保护拦截：拒绝关闭 Lucy 自身或控制台窗口 (%s / %r)", proc, title)
+            return False, "🛡️ 已拦截：不能关闭 Lucy 自身窗口"
         self.press_combo("alt+f4")
+        return True, f"已关闭窗口 ({title or proc})"
 
     def show_desktop(self) -> None:
         self.press_combo("win+d")
