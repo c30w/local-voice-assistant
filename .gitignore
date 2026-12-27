@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Downloaded AI Models (large binaries, downloaded via setup.ps1 / download_models.py)
+models/
+
+# Logs & local overrides
+logs/
+*.log
+config.local.yaml
+
+# OS
+.DS_Store
+Thumbs.db

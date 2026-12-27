@@ -1,0 +1,10 @@
+sherpa-onnx>=1.10.30
+sounddevice>=0.4.7
+numpy>=1.26.0
+pyyaml>=6.0.1
+pyperclip>=1.9.0
+pynput>=1.7.7
+pystray>=0.19.5
+Pillow>=10.3.0
+requests>=2.31.0
+pywin32>=306
