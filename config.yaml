@@ -1,25 +1,29 @@
-# Local Voice Assistant (Lucy) 配置文件
+# Local Voice Assistant (Lucy) v2.1 配置文件
 
 general:
   # 启动时是否开启离线语音唤醒（Hey Lucy / 你好露西）
   wake_word_enabled: true
-  # 全局快捷键：专注极速听写与文本框编辑（按一次开始说话，再按一次提前结束）
+  # 全局快捷键：唤起/结束持续聆听（按一次进入持续听写，再按一次立即休眠）
   hotkey: "ctrl+alt+space"
+  # 持续对话接续等待秒数：说完一句后保持清醒等待你继续接续说话，超时无声再休眠
+  continuous_timeout: 18.0
+  # 开启自适应语速与停顿学习（记录你的句中/句末停顿习惯，自动微调断句灵敏度）
+  adaptive_profile: true
   # 仅在识别结果末尾自动去除多余句号（聊天场景更自然）
   strip_trailing_period: false
-  # 是否播放极简提示音（开始/结束录音）
+  # 是否播放极简提示音（开始/结束）
   sound_feedback: true
-  # 录音最长秒数（防忘记关闭）
+  # 单句录音最长秒数
   max_record_seconds: 30
-  # 说完话静音停顿多少秒后自动结束录音
-  silence_timeout: 1.0
+  # 基础静音停顿秒数（开启 adaptive_profile 后会在 0.85~1.8s 间自适应学习微调）
+  silence_timeout: 1.15
   # 录音采样率（SenseVoice / Silero VAD 标准 16kHz）
   sample_rate: 16000
   # 麦克风设备索引（null 表示使用系统默认麦克风）
   input_device: null
 
 ui:
-  # 是否开启桌面 Siri 风格卡通悬浮球 + 实时字幕卡片
+  # 是否开启桌面 Siri 风格萌犬悬浮球 + 实时字幕卡片
   overlay_enabled: true
   # 助手显示名称
   assistant_name: "Lucy"
@@ -27,15 +31,20 @@ ui:
   alpha: 0.94
 
 wake_word:
-  # 自定义中文/英文音译唤醒词（每行格式：带声调拼音 @显示名）
+  # 自定义唤醒词（支持单条独立加权与阈值：:权重 #阈值 @显示名）
+  # Hey Lucy 覆盖多种中式/英式声学发音并单独降低触发阈值至 0.22，大幅提升灵敏度
   keywords:
     - "n ǐ h ǎo l ù x ī @你好露西"
-    - "h ēi l ù x ī @Hey_Lucy"
-    - "h èi l ù x ī @Hey_Lucy"
-  # 唤醒阈值（越大越防误触，越小越灵敏，建议 0.25~0.42）
+    - "h ēi l ù x ī :1.8 #0.22 @Hey_Lucy"
+    - "h èi l ù x ī :1.8 #0.22 @Hey_Lucy"
+    - "h ēi l ū x ī :1.8 #0.22 @Hey_Lucy"
+    - "h èi l ū x ī :1.8 #0.22 @Hey_Lucy"
+    - "h ēi l ù s ī :1.8 #0.22 @Hey_Lucy"
+    - "h āi l ù x ī :1.8 #0.22 @Hey_Lucy"
+  # 默认全局唤醒阈值（未单独指定 #阈值 的词使用此值）
   threshold: 0.30
-  # 唤醒后等待开口的最长秒数
-  listen_timeout: 6.5
+  # 首次唤醒后等待开口的最长秒数
+  listen_timeout: 7.0
 
 asr:
   # 推理线程数（6核CPU建议 4）
@@ -48,7 +57,7 @@ asr:
   partial_interval: 0.55
 
 llm:
-  # 是否启用本地 Ollama（自由语义编辑文本框 + 复杂口语/多步指令规划）
+  # 是否启用本地 Ollama（自由语义编辑文本框 + 复杂多步指令规划 + 正文与提示词剥离）
   enabled: true
   # Ollama API 地址
   base_url: "http://127.0.0.1:11434"
@@ -59,10 +68,64 @@ llm:
   # 请求超时秒数
   timeout: 20
 
+# 按当前前台软件自动适配发送键与应用内常用快捷键（支持按进程名或窗口标题关键词匹配）
+# 可按自己各软件的实际设置随时修改（例如微信如果设了 Ctrl+Enter 发送，把 wechat 的 send_key 改为 "ctrl+enter"）
+app_profiles:
+  default:
+    send_key: "enter"
+    newline_key: "shift+enter"
+    search_key: "ctrl+f"
+  wechat:
+    match: ["wechat", "weixin", "微信"]
+    send_key: "enter"
+    newline_key: "ctrl+enter"
+    search_key: "ctrl+f"
+  telegram:
+    match: ["telegram"]
+    send_key: "enter"
+    newline_key: "shift+enter"
+    search_key: "ctrl+f"
+  lianxin:
+    match: ["链信", "qkpay"]
+    send_key: "enter"
+    newline_key: "shift+enter"
+    search_key: "ctrl+f"
+  qq:
+    match: ["qq"]
+    send_key: "enter"
+    newline_key: "ctrl+enter"
+    search_key: "ctrl+f"
+  dingtalk:
+    match: ["dingtalk", "钉钉"]
+    send_key: "enter"
+    newline_key: "ctrl+enter"
+    search_key: "ctrl+f"
+  feishu:
+    match: ["feishu", "lark", "飞书"]
+    send_key: "enter"
+    newline_key: "shift+enter"
+    search_key: "ctrl+k"
+  antigravity:
+    match: ["antigravity"]
+    send_key: "enter"
+    newline_key: "shift+enter"
+    search_key: "ctrl+f"
+  browser:
+    match: ["chrome", "msedge", "firefox"]
+    send_key: "enter"
+    newline_key: "shift+enter"
+    search_key: "ctrl+f"
+  vscode:
+    match: ["code", "visual studio code"]
+    send_key: "enter"
+    newline_key: "shift+enter"
+    search_key: "ctrl+f"
+
 # 常用软件语音启动与窗口匹配映射（可按本机习惯自由增删）
 apps:
   微信: "WeChat"
   链信: "链信"
+  telegram: "Telegram"
   antigravity: "Antigravity"
   浏览器: "chrome"
   谷歌浏览器: "chrome"

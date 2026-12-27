@@ -1,4 +1,4 @@
-"""Windows 系统与应用窗口控制器（智能查找后台窗口、开始菜单索引、防误弹窗）"""
+"""Windows 系统与应用窗口控制器（按前台软件自动适配快捷键、应用内操控、防误弹窗）"""
 from __future__ import annotations
 
 import logging
@@ -10,17 +10,20 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pyperclip
+import win32api
 import win32con
 import win32gui
+import win32process
 from pynput.keyboard import Controller, Key
 
 logger = logging.getLogger("voice_assistant.system")
 
-# 常见软件中英文别名 & 语音近音词纠偏表
 WINDOW_ALIASES: dict[str, list[str]] = {
     "antigravity": ["antigravity", "ant gravity", "anti gravity", "反重力"],
     "微信": ["微信", "wechat"],
-    "链信": ["链信", "电信", "练信"],
+    "链信": ["链信", "电信", "练信", "qkpay"],
+    "telegram": ["telegram", "电报"],
     "浏览器": ["chrome", "google chrome", "edge", "firefox", "浏览器", "crome"],
     "谷歌浏览器": ["chrome", "google chrome", "crome"],
     "chrome": ["chrome", "google chrome", "crome", "谷歌浏览器"],
@@ -36,10 +39,35 @@ WINDOW_ALIASES: dict[str, list[str]] = {
     "飞书": ["飞书", "feishu", "lark"],
 }
 
-# 口语中常夹杂的无意义修饰词，清洗后再做应用/窗口匹配
 NOISE_WORDS_RE = re.compile(
     r"(在后台的|已经打开的|后台的|刚才那个|刚才的|那个|这个|一下|软件|程序|应用|窗口|客户端)"
 )
+
+SPECIAL_KEYS = {
+    "ctrl": Key.ctrl,
+    "alt": Key.alt,
+    "shift": Key.shift,
+    "cmd": Key.cmd,
+    "win": Key.cmd,
+    "enter": Key.enter,
+    "return": Key.enter,
+    "tab": Key.tab,
+    "esc": Key.esc,
+    "space": Key.space,
+    "backspace": Key.backspace,
+    "delete": Key.delete,
+    "left": Key.left,
+    "right": Key.right,
+    "up": Key.up,
+    "down": Key.down,
+    "page_up": Key.page_up,
+    "page_down": Key.page_down,
+    "home": Key.home,
+    "end": Key.end,
+    "f1": Key.f1, "f2": Key.f2, "f3": Key.f3, "f4": Key.f4,
+    "f5": Key.f5, "f6": Key.f6, "f7": Key.f7, "f8": Key.f8,
+    "f9": Key.f9, "f10": Key.f10, "f11": Key.f11, "f12": Key.f12,
+}
 
 
 def _normalize(text: str) -> str:
@@ -53,11 +81,11 @@ class SystemController:
         self.apps: dict[str, str] = {
             k.lower(): v for k, v in (cfg.get("apps") or {}).items()
         }
+        self.app_profiles: dict[str, dict[str, Any]] = cfg.get("app_profiles") or {}
         self.kb = Controller()
         self._shortcut_index: dict[str, Path] = self._build_start_menu_index()
 
     def _build_start_menu_index(self) -> dict[str, Path]:
-        """扫描 Windows 开始菜单快捷方式（仅启动时扫一次，用于安全精准启动任意已装软件）"""
         index: dict[str, Path] = {}
         roots = [
             Path(os.environ.get("PROGRAMDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
@@ -71,9 +99,93 @@ class SystemController:
                 compact = re.sub(r"[\s\-_]+", "", stem)
                 index[stem] = lnk
                 index[compact] = lnk
-        logger.debug("已索引 %d 条开始菜单快捷方式", len(index))
         return index
 
+    # ==================== 前台软件感知与应用内快捷键适配 ====================
+    def get_foreground_app_info(self) -> tuple[str, str]:
+        """返回当前前台窗口的 (进程名小写, 窗口标题)"""
+        hwnd = win32gui.GetForegroundWindow()
+        if not hwnd:
+            return "", ""
+        title = win32gui.GetWindowText(hwnd).strip()
+        proc_name = ""
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if pid:
+                hproc = win32api.OpenProcess(
+                    win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid
+                )
+                try:
+                    exe_path = win32process.GetModuleFileNameEx(hproc, 0)
+                    proc_name = Path(exe_path).stem.lower()
+                finally:
+                    win32api.CloseHandle(hproc)
+        except Exception:
+            pass
+        return proc_name, title
+
+    def get_active_app_profile(self) -> tuple[str, dict[str, Any]]:
+        """根据当前前台进程名/窗口标题自动匹配对应的快捷键配置"""
+        proc, title = self.get_foreground_app_info()
+        haystack = f"{proc} {title}".lower()
+        default_prof = self.app_profiles.get("default", {"send_key": "enter", "newline_key": "shift+enter", "search_key": "ctrl+f"})
+
+        for prof_name, prof in self.app_profiles.items():
+            if prof_name == "default" or not isinstance(prof, dict):
+                continue
+            matches = prof.get("match") or []
+            if any(str(m).lower() in haystack for m in matches):
+                merged = dict(default_prof)
+                merged.update(prof)
+                return prof_name, merged
+        return (proc or "default"), dict(default_prof)
+
+    def press_combo(self, combo: str) -> None:
+        """发送组合键，如 'enter'、'ctrl+enter'、'ctrl+f'、'alt+left'"""
+        parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
+        keys = [SPECIAL_KEYS.get(p, p) for p in parts]
+        for k in keys:
+            self.kb.press(k)
+        time.sleep(0.04)
+        for k in reversed(keys):
+            self.kb.release(k)
+
+    def send_message_active_app(self) -> str:
+        """按当前前台软件专属的 send_key 发送消息"""
+        app_name, prof = self.get_active_app_profile()
+        send_key = str(prof.get("send_key", "enter"))
+        logger.info("前台应用 [%s] 使用发送键: %s", app_name, send_key)
+        self.press_combo(send_key)
+        return f"📨 已发送 ({app_name}: {send_key})"
+
+    def newline_active_app(self) -> str:
+        app_name, prof = self.get_active_app_profile()
+        nl_key = str(prof.get("newline_key", "shift+enter"))
+        self.press_combo(nl_key)
+        return f"↵ 已换行 ({app_name}: {nl_key})"
+
+    def search_in_active_app(self, query: str) -> str:
+        app_name, prof = self.get_active_app_profile()
+        search_key = str(prof.get("search_key", "ctrl+f"))
+        self.press_combo(search_key)
+        time.sleep(0.15)
+        if query:
+            old = ""
+            try:
+                old = pyperclip.paste() or ""
+                pyperclip.copy(query)
+                time.sleep(0.05)
+                self.press_combo("ctrl+v")
+                time.sleep(0.08)
+                self.press_combo("enter")
+            finally:
+                try:
+                    pyperclip.copy(old)
+                except Exception:
+                    pass
+        return f"🔍 已在 {app_name} 中搜索: {query}"
+
+    # ==================== 窗口查找、切换与安全启动 ====================
     def _expand_candidates(self, query: str) -> list[str]:
         raw = query.strip().lower()
         clean = _normalize(query)
@@ -116,7 +228,6 @@ class SystemController:
         try:
             if win32gui.IsIconic(hwnd):
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-            # 发送无害 Alt 键绕过 Windows SetForegroundWindow 前台锁限制
             self.kb.press(Key.alt)
             self.kb.release(Key.alt)
             win32gui.SetForegroundWindow(hwnd)
@@ -126,7 +237,6 @@ class SystemController:
             return False
 
     def switch_window(self, query: str) -> tuple[bool, str]:
-        """模糊匹配已打开的可见窗口并置顶激活，返回 (是否成功, 匹配窗口名)"""
         candidates = self._expand_candidates(query)
         if not candidates:
             return False, ""
@@ -144,30 +254,15 @@ class SystemController:
         return False, ""
 
     def switch_previous_window(self) -> None:
-        """切换到上一个应用 (Alt + Tab)"""
-        self.kb.press(Key.alt)
-        self.kb.press(Key.tab)
-        time.sleep(0.05)
-        self.kb.release(Key.tab)
-        self.kb.release(Key.alt)
+        self.press_combo("alt+tab")
 
     def open_app(self, name: str) -> tuple[bool, str]:
-        """
-        安全智能打开应用（绝不盲目 cmd /c start 弹系统报错框）：
-        1. 若后台已有匹配窗口，直接切换到前台置顶；
-        2. 匹配 config.yaml 的 apps 映射；
-        3. 匹配 Windows 开始菜单 .lnk 快捷方式；
-        4. 匹配系统 PATH 可执行文件；
-        找不到则返回 (False, 提示信息)。
-        """
-        # 1. 优先切后台已开窗口
         ok, win_title = self.switch_window(name)
         if ok:
             return True, f"已切到后台窗口: {win_title}"
 
         candidates = self._expand_candidates(name)
 
-        # 2. 查 config.yaml 映射
         target: str | None = None
         for c in candidates:
             if c in self.apps:
@@ -191,12 +286,10 @@ class SystemController:
                         creationflags=subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS,
                     )
                     return True, f"已启动 {target}"
-                # 映射名本身也去查一次开始菜单
                 candidates.insert(0, target.lower())
             except Exception as e:
                 logger.error("按配置启动失败 (%s): %s", target, e)
 
-        # 3. 查开始菜单 .lnk 快捷方式
         for c in candidates:
             if len(c) < 2:
                 continue
@@ -212,7 +305,6 @@ class SystemController:
                     os.startfile(str(lnk))
                     return True, f"已启动 {lnk.stem}"
 
-        # 4. 查 PATH
         for c in candidates:
             exe = shutil.which(c)
             if exe:
@@ -237,13 +329,7 @@ class SystemController:
             win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
 
     def close_active(self) -> None:
-        self.kb.press(Key.alt)
-        self.kb.press(Key.f4)
-        self.kb.release(Key.f4)
-        self.kb.release(Key.alt)
+        self.press_combo("alt+f4")
 
     def show_desktop(self) -> None:
-        self.kb.press(Key.cmd)
-        self.kb.press("d")
-        self.kb.release("d")
-        self.kb.release(Key.cmd)
+        self.press_combo("win+d")

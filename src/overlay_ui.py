@@ -1,4 +1,4 @@
-"""Siri 风格桌面卡通悬浮球 + 实时声波 + 实时流式字幕卡片（不抢输入焦点）"""
+"""Siri 风格桌面萌犬小狗头悬浮球 + 实时声波 + 实时流式字幕卡片（绝不抢输入焦点）"""
 from __future__ import annotations
 
 import ctypes
@@ -11,7 +11,6 @@ from typing import Any, Callable
 
 logger = logging.getLogger("voice_assistant.ui")
 
-# Win32 窗口扩展样式：置顶、不在任务栏显示、点击/显示时不激活（绝不抢输入框焦点）
 GWL_EXSTYLE = -20
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOOLWINDOW = 0x00000080
@@ -22,14 +21,14 @@ TRANSPARENT_KEY = "#010203"
 
 class LucyOverlayUI:
     """
-    三态桌面悬浮窗：
-      - sleep: 休眠态小卡通球 (76x76)，可自由拖拽，单击直接唤起
-      - listening: 唤醒/聆听态展开胶囊 (420x116)，卡通睁眼 + 实时声波 + 实时流式字幕
-      - thinking / result: 蓝色思考态 & 执行结果反馈，2.4 秒后自动缩回休眠球
+    三态桌面悬浮窗（可爱柴犬小狗头 Lucy）：
+      - sleep: 休眠态萌犬悬浮球 (82x82)，垂耳闭眼 + 漂浮 zZ，可拖拽，单击唤起/休眠
+      - listening: 持续聆听态展开胶囊 (430x120)，竖耳睁大亮晶晶眼睛 + 12 根 Siri 彩色声波 + 实时流式字幕
+      - thinking / result: 蓝色思考态 & 执行结果反馈（持续会话期间展示结果后继续保持聆听态）
     """
 
-    BALL_W, BALL_H = 76, 76
-    CARD_W, CARD_H = 420, 116
+    BALL_W, BALL_H = 82, 82
+    CARD_W, CARD_H = 430, 120
 
     def __init__(
         self,
@@ -51,7 +50,6 @@ class LucyOverlayUI:
         self._collapse_at: float = 0.0
         self._wake_enabled: bool = bool(cfg.get("general", {}).get("wake_word_enabled", True))
 
-        # 拖拽状态
         self._drag_x = 0
         self._drag_y = 0
         self._drag_moved = False
@@ -67,8 +65,7 @@ class LucyOverlayUI:
         self.screen_w = self.root.winfo_screenwidth()
         self.screen_h = self.root.winfo_screenheight()
 
-        # 默认锚点在右下角（任务栏上方留出边距）
-        self.anchor_right = self.screen_w - 26
+        self.anchor_right = self.screen_w - 24
         self.anchor_bottom = self.screen_h - 72
 
         self.canvas = tk.Canvas(
@@ -128,9 +125,9 @@ class LucyOverlayUI:
         if not self._drag_moved:
             self.on_click_trigger()
 
-    # ==================== 线程安全的外部调用接口 ====================
-    def set_listening(self, label: str = "正在聆听...") -> None:
-        self._q.put(("listening", label))
+    # ==================== 线程安全外部调用接口 ====================
+    def set_listening(self, label: str = "正在聆听...", hint: str = "请说话，我在听...") -> None:
+        self._q.put(("listening", (label, hint)))
 
     def set_partial_text(self, text: str) -> None:
         self._q.put(("partial", text))
@@ -141,8 +138,8 @@ class LucyOverlayUI:
     def set_thinking(self, text: str) -> None:
         self._q.put(("thinking", text))
 
-    def show_result(self, text: str, duration: float = 2.6) -> None:
-        self._q.put(("result", (text, duration)))
+    def show_result(self, text: str, duration: float = 2.4, keep_open: bool = False) -> None:
+        self._q.put(("result", (text, duration, keep_open)))
 
     def set_sleep(self) -> None:
         self._q.put(("sleep", None))
@@ -167,9 +164,11 @@ class LucyOverlayUI:
             elif cmd == "wake_flag":
                 self._wake_enabled = bool(payload)
             elif cmd == "listening":
+                label, hint = payload
                 self._state = "listening"
-                self._status_text = str(payload)
-                self._live_text = "请说话，我在听..."
+                self._status_text = str(label)
+                if hint:
+                    self._live_text = str(hint)
                 self._collapse_at = 0.0
                 self._apply_geometry(self.CARD_W, self.CARD_H)
                 self._apply_no_activate()
@@ -180,19 +179,19 @@ class LucyOverlayUI:
                 self._audio_level = float(payload)
             elif cmd == "thinking":
                 self._state = "thinking"
-                self._status_text = f"{self.name} 正在思考与执行..."
+                self._status_text = f"🐶 {self.name} 正在思考与执行..."
                 if payload:
                     self._live_text = str(payload)
                 self._audio_level = 0.0
                 self._collapse_at = 0.0
                 self._apply_geometry(self.CARD_W, self.CARD_H)
             elif cmd == "result":
-                text, dur = payload
+                text, dur, keep_open = payload
                 self._state = "result"
-                self._status_text = f"{self.name} 已完成"
+                self._status_text = f"🐶 {self.name} · 继续说即可接续 / 说“休眠”退出" if keep_open else f"🐶 {self.name} 已完成"
                 self._live_text = str(text)
                 self._audio_level = 0.0
-                self._collapse_at = time.monotonic() + float(dur)
+                self._collapse_at = 0.0 if keep_open else (time.monotonic() + float(dur))
                 self._apply_geometry(self.CARD_W, self.CARD_H)
             elif cmd == "sleep":
                 self._state = "sleep"
@@ -220,98 +219,129 @@ class LucyOverlayUI:
         ]
         self.canvas.create_polygon(pts, smooth=True, **kwargs)
 
-    def _draw_avatar(self, cx: float, cy: float, radius: float, mode: str) -> None:
+    def _draw_puppy_avatar(self, cx: float, cy: float, r: float, mode: str) -> None:
+        """绘制超萌柴犬卡通小狗头（支持休眠/聆听/思考/开心四态动态表情）"""
         c = self.canvas
         t = self._tick * 0.14
 
-        # 外圈呼吸/声波光环
+        # 外圈 Siri 光环
         if mode == "sleep":
             ring_col = "#38BDF8" if self._wake_enabled else "#64748B"
             pulse = 1.5 * math.sin(t * 0.6)
         elif mode == "listening":
             ring_col = "#10B981"
-            pulse = 3.0 + 5.0 * self._smooth_level
+            pulse = 2.5 + 5.0 * self._smooth_level
         elif mode == "thinking":
             ring_col = "#60A5FA"
             pulse = 2.5 * math.sin(t * 2.0)
         else:
-            ring_col = "#A78BFA"
-            pulse = 1.0
+            ring_col = "#F59E0B"
+            pulse = 1.5
 
         c.create_oval(
-            cx - radius - pulse - 3, cy - radius - pulse - 3,
-            cx + radius + pulse + 3, cy + radius + pulse + 3,
+            cx - r - pulse - 5, cy - r - pulse - 5,
+            cx + r + pulse + 5, cy + r + pulse + 5,
             outline=ring_col, width=2.5,
         )
-
-        # 卡通小机器人圆脸底色
+        # 圆形深色背景底盘
         c.create_oval(
-            cx - radius, cy - radius,
-            cx + radius, cy + radius,
-            fill="#111827", outline="#1F2937", width=1.5,
-        )
-        # 顶部小天线/耳朵装饰
-        c.create_line(cx, cy - radius, cx, cy - radius - 6, fill=ring_col, width=2)
-        c.create_oval(cx - 3, cy - radius - 9, cx + 3, cy - radius - 3, fill=ring_col, outline="")
-
-        # 脸部屏幕面罩
-        fw, fh = radius * 0.72, radius * 0.50
-        self._draw_rounded_rect(
-            cx - fw, cy - fh + 1, cx + fw, cy + fh + 2, r=8,
-            fill="#0B1220", outline="#1E293B", width=1,
+            cx - r - 3, cy - r - 3,
+            cx + r + 3, cy + r + 3,
+            fill="#111827", outline="#1F2937", width=1,
         )
 
-        # 表情绘制
-        eye_y = cy - 1
-        eye_dx = radius * 0.30
+        # 小狗耳朵（休眠时微微下垂，聆听/开心时警觉竖起随音量微动）
+        ear_lift = -2.5 if mode == "sleep" else (2.0 + 2.5 * self._smooth_level)
+        # 左耳外轮廓 + 粉色内耳
+        c.create_polygon(
+            cx - r * 0.72, cy - r * 0.15,
+            cx - r * 0.85, cy - r * 0.95 - ear_lift,
+            cx - r * 0.18, cy - r * 0.62,
+            fill="#D97706", outline="#92400E", width=1.2, smooth=True,
+        )
+        c.create_polygon(
+            cx - r * 0.65, cy - r * 0.25,
+            cx - r * 0.74, cy - r * 0.78 - ear_lift * 0.8,
+            cx - r * 0.30, cy - r * 0.56,
+            fill="#FDBA74", outline="", smooth=True,
+        )
+        # 右耳外轮廓 + 粉色内耳
+        c.create_polygon(
+            cx + r * 0.72, cy - r * 0.15,
+            cx + r * 0.85, cy - r * 0.95 - ear_lift,
+            cx + r * 0.18, cy - r * 0.62,
+            fill="#D97706", outline="#92400E", width=1.2, smooth=True,
+        )
+        c.create_polygon(
+            cx + r * 0.65, cy - r * 0.25,
+            cx + r * 0.74, cy - r * 0.78 - ear_lift * 0.8,
+            cx + r * 0.30, cy - r * 0.56,
+            fill="#FDBA74", outline="", smooth=True,
+        )
+
+        # 小狗毛茸茸暖橘色头部
+        c.create_oval(
+            cx - r * 0.82, cy - r * 0.72,
+            cx + r * 0.82, cy + r * 0.82,
+            fill="#F59E0B", outline="#B45309", width=1.2,
+        )
+        # 柴犬标志性奶油白下半脸 + 脸颊
+        c.create_oval(
+            cx - r * 0.68, cy - r * 0.08,
+            cx + r * 0.68, cy + r * 0.80,
+            fill="#FEF3C7", outline="",
+        )
+        # 可爱浅黄豆豆眉
+        c.create_oval(cx - r * 0.38, cy - r * 0.36, cx - r * 0.18, cy - r * 0.22, fill="#FEF3C7", outline="")
+        c.create_oval(cx + r * 0.18, cy - r * 0.36, cx + r * 0.38, cy - r * 0.22, fill="#FEF3C7", outline="")
+
+        # 腮红
+        c.create_oval(cx - r * 0.58, cy + r * 0.08, cx - r * 0.36, cy + r * 0.24, fill="#FDA4AF", outline="")
+        c.create_oval(cx + r * 0.36, cy + r * 0.08, cx + r * 0.58, cy + r * 0.24, fill="#FDA4AF", outline="")
+
+        # 眼睛
+        ey = cy - r * 0.06
+        edx = r * 0.30
         if mode == "sleep":
-            # 闭眼弯弧 + 漂浮 Zzz
-            c.create_arc(
-                cx - eye_dx - 5, eye_y - 3, cx - eye_dx + 5, eye_y + 5,
-                start=195, extent=150, style="arc", outline="#94A3B8", width=2,
-            )
-            c.create_arc(
-                cx + eye_dx - 5, eye_y - 3, cx + eye_dx + 5, eye_y + 5,
-                start=195, extent=150, style="arc", outline="#94A3B8", width=2,
-            )
+            # 闭眼熟睡弧线 + 飘浮 zZ
+            c.create_arc(cx - edx - 4, ey - 2, cx - edx + 4, ey + 4, start=190, extent=160, style="arc", outline="#1F2937", width=2)
+            c.create_arc(cx + edx - 4, ey - 2, cx + edx + 4, ey + 4, start=190, extent=160, style="arc", outline="#1F2937", width=2)
             if self._wake_enabled:
                 z_off = 3 * math.sin(t * 0.5)
                 c.create_text(
-                    cx + radius * 0.55, cy - radius * 0.55 + z_off,
+                    cx + r * 0.72, cy - r * 0.70 + z_off,
                     text="zZ", fill="#38BDF8", font=("Segoe UI", 8, "bold"),
                 )
         elif mode == "listening":
-            # 睁大发光翠绿大眼 + 微笑
-            er = 4.2 + 1.2 * self._smooth_level
-            c.create_oval(cx - eye_dx - er, eye_y - er, cx - eye_dx + er, eye_y + er, fill="#34D399", outline="")
-            c.create_oval(cx + eye_dx - er, eye_y - er, cx + eye_dx + er, eye_y + er, fill="#34D399", outline="")
-            c.create_arc(
-                cx - 6, cy + 2, cx + 6, cy + 10,
-                start=200, extent=140, style="arc", outline="#34D399", width=2,
-            )
+            # 睁大水灵灵大黑眼 + 白色高光点
+            er = 3.8 + 0.8 * self._smooth_level
+            c.create_oval(cx - edx - er, ey - er, cx - edx + er, ey + er, fill="#111827", outline="")
+            c.create_oval(cx + edx - er, ey - er, cx + edx + er, ey + er, fill="#111827", outline="")
+            c.create_oval(cx - edx - 1.5, ey - 2.2, cx - edx + 0.5, ey - 0.2, fill="white", outline="")
+            c.create_oval(cx + edx - 1.5, ey - 2.2, cx + edx + 0.5, ey - 0.2, fill="white", outline="")
         elif mode == "thinking":
-            # 蓝色思考眨动眼
-            shift = 2.5 * math.sin(t * 2.2)
-            c.create_oval(cx - eye_dx - 4 + shift, eye_y - 4, cx - eye_dx + 4 + shift, eye_y + 4, fill="#60A5FA", outline="")
-            c.create_oval(cx + eye_dx - 4 + shift, eye_y - 4, cx + eye_dx + 4 + shift, eye_y + 4, fill="#60A5FA", outline="")
-            c.create_line(cx - 5, cy + 7, cx + 5, cy + 7, fill="#60A5FA", width=2)
+            # 眼珠左右思考晃动
+            shift = 2.0 * math.sin(t * 2.4)
+            c.create_oval(cx - edx - 3.5 + shift, ey - 3.5, cx - edx + 3.5 + shift, ey + 3.5, fill="#111827", outline="")
+            c.create_oval(cx + edx - 3.5 + shift, ey - 3.5, cx + edx + 3.5 + shift, ey + 3.5, fill="#111827", outline="")
         else:
             # 开心完成笑眼 (^ ^)
-            c.create_arc(
-                cx - eye_dx - 5, eye_y - 4, cx - eye_dx + 5, eye_y + 4,
-                start=15, extent=150, style="arc", outline="#C4B5FD", width=2.2,
-            )
-            c.create_arc(
-                cx + eye_dx - 5, eye_y - 4, cx + eye_dx + 5, eye_y + 4,
-                start=15, extent=150, style="arc", outline="#C4B5FD", width=2.2,
-            )
-            c.create_arc(
-                cx - 6, cy + 2, cx + 6, cy + 10,
-                start=200, extent=140, style="arc", outline="#C4B5FD", width=2,
-            )
+            c.create_arc(cx - edx - 4.5, ey - 3, cx - edx + 4.5, ey + 4, start=15, extent=150, style="arc", outline="#111827", width=2.2)
+            c.create_arc(cx + edx - 4.5, ey - 3, cx + edx + 4.5, ey + 4, start=15, extent=150, style="arc", outline="#111827", width=2.2)
+
+        # 小黑鼻子
+        ny = cy + r * 0.16
+        c.create_oval(cx - 4.0, ny - 2.8, cx + 4.0, ny + 2.8, fill="#1F2937", outline="")
+
+        # 嘴巴 + 聆听/开心时露出萌萌粉红小舌头
+        my = ny + 4.5
+        c.create_arc(cx - 7, my - 3, cx, my + 4, start=200, extent=140, style="arc", outline="#1F2937", width=1.6)
+        c.create_arc(cx, my - 3, cx + 7, my + 4, start=200, extent=140, style="arc", outline="#1F2937", width=1.6)
+        if mode in ("listening", "result"):
+            tongue_h = 4.5 + (3.0 * self._smooth_level if mode == "listening" else 1.5)
+            c.create_oval(cx - 3.2, my + 1, cx + 3.2, my + 1 + tongue_h, fill="#FB7185", outline="")
 
     def _draw_wave_bars(self, x0: float, y_mid: float) -> None:
-        """Siri 风格 12 根动态彩色声波条"""
         colors = [
             "#34D399", "#2DD4BF", "#38BDF8", "#60A5FA", "#818CF8", "#A78BFA",
             "#A78BFA", "#818CF8", "#60A5FA", "#38BDF8", "#2DD4BF", "#34D399",
@@ -339,39 +369,36 @@ class LucyOverlayUI:
         self.canvas.delete("all")
 
         if self._state == "sleep":
-            self._draw_avatar(self.BALL_W / 2, self.BALL_H / 2 + 2, 24, "sleep")
+            self._draw_puppy_avatar(self.BALL_W / 2, self.BALL_H / 2 + 3, 25, "sleep")
             return
 
-        # 展开态暗黑毛玻璃圆角卡片
+        # 展开态暗黑圆角卡片
         self._draw_rounded_rect(
             4, 4, self.CARD_W - 4, self.CARD_H - 4, r=24,
             fill="#0F172A", outline="#334155", width=1.5,
         )
-        self._draw_avatar(54, self.CARD_H / 2 + 2, 27, self._state)
+        self._draw_puppy_avatar(56, self.CARD_H / 2 + 3, 27, self._state)
 
-        # 顶部状态栏
         self.canvas.create_text(
-            100, 26,
+            104, 26,
             text=self._status_text,
             anchor="w",
             fill="#94A3B8",
             font=("Microsoft YaHei UI", 9, "bold"),
         )
 
-        # 右上角动态声波（聆听态）
         if self._state == "listening":
-            self._draw_wave_bars(308, 26)
+            self._draw_wave_bars(318, 26)
 
-        # 实时流式字幕 / 执行结果展示区（自动换行、最多展示最后 64 字）
         display = self._live_text.strip()
-        if len(display) > 66:
-            display = "…" + display[-65:]
+        if len(display) > 68:
+            display = "…" + display[-67:]
         text_color = "#F8FAFC" if self._state != "result" else "#A7F3D0"
         self.canvas.create_text(
-            100, 50,
+            104, 50,
             text=display,
             anchor="nw",
-            width=self.CARD_W - 118,
+            width=self.CARD_W - 122,
             fill=text_color,
             font=("Microsoft YaHei UI", 11),
         )

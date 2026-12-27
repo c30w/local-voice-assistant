@@ -1,4 +1,4 @@
-"""本地离线音频引擎：SenseVoice ASR（含实时流式预览）+ Silero VAD + 中文关键词唤醒 (KWS)"""
+"""本地离线音频引擎：SenseVoice ASR（含实时流式预览）+ Silero VAD（自适应停顿统计）+ 强化中英唤醒 (KWS)"""
 from __future__ import annotations
 
 import logging
@@ -6,7 +6,7 @@ import queue
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Tuple
 
 import numpy as np
 import sherpa_onnx
@@ -18,7 +18,7 @@ logger = logging.getLogger("voice_assistant.audio")
 
 
 class LocalAudioEngine:
-    """封装离线语音唤醒、自动断句录音（带实时音量/实时字幕回调）与 SenseVoice 识别"""
+    """封装离线语音唤醒、自适应静音断句录音（带实时音量/实时字幕回调）与 SenseVoice 识别"""
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
@@ -26,7 +26,7 @@ class LocalAudioEngine:
         asr_cfg = cfg.get("asr", {})
         self.sample_rate: int = int(gen.get("sample_rate", 16000))
         self.input_device = gen.get("input_device", None)
-        self.silence_timeout: float = float(gen.get("silence_timeout", 1.0))
+        self.silence_timeout: float = float(gen.get("silence_timeout", 1.15))
         self.max_record_seconds: float = float(gen.get("max_record_seconds", 30.0))
         self.partial_interval: float = float(asr_cfg.get("partial_interval", 0.55))
 
@@ -81,8 +81,12 @@ class LocalAudioEngine:
             "keywords",
             [
                 "n ǐ h ǎo l ù x ī @你好露西",
-                "h ēi l ù x ī @Hey_Lucy",
-                "h èi l ù x ī @Hey_Lucy",
+                "h ēi l ù x ī :1.8 #0.22 @Hey_Lucy",
+                "h èi l ù x ī :1.8 #0.22 @Hey_Lucy",
+                "h ēi l ū x ī :1.8 #0.22 @Hey_Lucy",
+                "h èi l ū x ī :1.8 #0.22 @Hey_Lucy",
+                "h ēi l ù s ī :1.8 #0.22 @Hey_Lucy",
+                "h āi l ù x ī :1.8 #0.22 @Hey_Lucy",
             ],
         )
         keywords_file = kws_dir / "custom_keywords.txt"
@@ -101,14 +105,14 @@ class LocalAudioEngine:
             keywords_threshold=float(kw_cfg.get("threshold", 0.30)),
             provider="cpu",
         )
-        logger.info("KWS 唤醒模型加载完成 (%.2fs)，唤醒词数: %d", time.perf_counter() - t0, len(keywords_list))
+        logger.info("KWS 唤醒模型加载完成 (%.2fs)，唤醒词变体数: %d", time.perf_counter() - t0, len(keywords_list))
         return kws
 
-    def _create_vad(self) -> sherpa_onnx.VoiceActivityDetector:
+    def _create_vad(self, silence_timeout: float) -> sherpa_onnx.VoiceActivityDetector:
         vad_cfg = sherpa_onnx.VadModelConfig()
         vad_cfg.silero_vad.model = str(self.vad_model_path)
         vad_cfg.silero_vad.threshold = 0.50
-        vad_cfg.silero_vad.min_silence_duration = self.silence_timeout
+        vad_cfg.silero_vad.min_silence_duration = silence_timeout
         vad_cfg.silero_vad.min_speech_duration = 0.18
         vad_cfg.sample_rate = self.sample_rate
         return sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=self.max_record_seconds + 5)
@@ -132,16 +136,18 @@ class LocalAudioEngine:
 
     def record_utterance(
         self,
-        wait_speech_timeout: float = 6.5,
+        wait_speech_timeout: float = 7.0,
+        silence_timeout: float | None = None,
         on_level: Callable[[float], None] | None = None,
         on_partial: Callable[[str], None] | None = None,
-    ) -> np.ndarray | None:
+    ) -> Tuple[np.ndarray | None, float, float]:
         """
-        打开麦克风录音，通过 Silero VAD 自动检测开始说话和说完静音停顿。
-        录音期间实时回调音量（驱动声波）并定时回调 SenseVoice 流式字幕预览。
+        打开麦克风录音，自动检测开始说话与自适应静音断句。
+        返回 (samples, speech_seconds, max_mid_pause) 用于自适应语速学习。
         """
         self._stop_recording_event.clear()
-        vad = self._create_vad()
+        eff_silence = float(silence_timeout if silence_timeout is not None else self.silence_timeout)
+        vad = self._create_vad(eff_silence)
         audio_q: queue.Queue[np.ndarray] = queue.Queue()
         chunk_size = 512  # 32ms @ 16kHz
 
@@ -152,9 +158,11 @@ class LocalAudioEngine:
 
         collected: list[np.ndarray] = []
         speech_started = False
+        speech_start_ts = 0.0
         last_speech_time = time.monotonic()
         last_partial_time = time.monotonic()
         start_time = time.monotonic()
+        max_mid_pause = 0.0
         partial_busy = threading.Event()
 
         def run_partial_async(buf_snapshot: np.ndarray) -> None:
@@ -177,12 +185,11 @@ class LocalAudioEngine:
         ):
             while not self._stop_recording_event.is_set():
                 now = time.monotonic()
-                if now - start_time >= self.max_record_seconds:
-                    logger.info("达到最大录音时长 %.1fs，自动结束", self.max_record_seconds)
+                if speech_started and (now - speech_start_ts >= self.max_record_seconds):
+                    logger.info("达到单句最大录音时长 %.1fs，自动分段处理", self.max_record_seconds)
                     break
                 if not speech_started and (now - start_time >= wait_speech_timeout):
-                    logger.info("等待说话超时 (%.1fs)，取消本次录音", wait_speech_timeout)
-                    return None
+                    return None, 0.0, 0.0
 
                 try:
                     chunk = audio_q.get(timeout=0.1)
@@ -191,22 +198,25 @@ class LocalAudioEngine:
 
                 if on_level:
                     rms = float(np.sqrt(np.mean(chunk * chunk)))
-                    # 归一化放大，便于声波视觉跳动自然
                     on_level(min(1.0, rms * 14.0))
 
                 vad.accept_waveform(chunk)
                 is_speech = vad.is_speech_detected()
                 if is_speech:
+                    now_s = time.monotonic()
                     if not speech_started:
                         speech_started = True
-                        logger.debug("VAD 检测到人声开始")
-                    last_speech_time = time.monotonic()
+                        speech_start_ts = now_s
+                    else:
+                        gap = now_s - last_speech_time
+                        if gap > max_mid_pause:
+                            max_mid_pause = gap
+                    last_speech_time = now_s
 
                 collected.append(chunk)
                 if not speech_started and len(collected) > 18:
                     collected.pop(0)
 
-                # 说话过程中定期刷新实时流式字幕预览
                 if (
                     speech_started
                     and on_partial
@@ -220,13 +230,14 @@ class LocalAudioEngine:
                         target=run_partial_async, args=(snapshot,), daemon=True
                     ).start()
 
-                if speech_started and (time.monotonic() - last_speech_time >= self.silence_timeout):
-                    logger.debug("VAD 检测到说完静音 %.1fs，结束录音", self.silence_timeout)
+                if speech_started and (time.monotonic() - last_speech_time >= eff_silence):
                     break
 
         if not collected or not speech_started:
-            return None
-        return np.concatenate(collected, axis=0)
+            return None, 0.0, 0.0
+
+        speech_seconds = max(0.2, last_speech_time - speech_start_ts)
+        return np.concatenate(collected, axis=0), speech_seconds, max_mid_pause
 
     def run_wake_word_loop(
         self,
@@ -234,7 +245,6 @@ class LocalAudioEngine:
         pause_event: threading.Event,
         on_wake: Callable[[str], None],
     ) -> None:
-        """后台低功耗循环监听唤醒词（你好露西 / Hey Lucy），检测到后回调 on_wake(keyword)"""
         if self.kws is None:
             return
 
